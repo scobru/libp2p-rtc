@@ -128,6 +128,105 @@ async fn relayed_connection_carries_channels() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn relays_keep_serving_an_address_whose_peers_retry_unreachable_ones() {
+    // libp2p's default limit (per IP: 60, then one a minute, refusals counted) shut everyone behind
+    // an address out once one peer there kept retrying peers without a reservation.
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let circuit = timeout(T, b.reserve(relay_addr.clone())).await.expect("timed out").unwrap();
+
+    // Three peers on this address (loopback), each below its own limit, 75 refusals together.
+    for _ in 0..3 {
+        let (retrying, _events) = Node::start(config()).await.unwrap();
+        for _ in 0..25 {
+            let ghost = Keypair::generate_ed25519().public().to_peer_id();
+            let addr = relay_addr.clone().with(libp2p::multiaddr::Protocol::P2pCircuit).with(libp2p::multiaddr::Protocol::P2p(ghost));
+            assert!(timeout(T, retrying.dial(ghost, vec![addr])).await.expect("timed out").is_err());
+        }
+    }
+
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").expect("the relay still carries circuits from this address");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_dial_is_not_repeated_on_the_same_addresses_at_once() {
+    let (relay, _relay_events) = Node::start(config()).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let ghost = Keypair::generate_ed25519().public().to_peer_id();
+    let via_relay = relay_addr.clone().with(libp2p::multiaddr::Protocol::P2pCircuit).with(libp2p::multiaddr::Protocol::P2p(ghost));
+
+    let first = timeout(T, a.dial(ghost, vec![via_relay.clone()])).await.expect("timed out").unwrap_err().to_string();
+    assert!(!first.contains("not retried"), "{first}");
+    // The same address again: the earlier failure, without dialling.
+    let again = timeout(T, a.dial(ghost, vec![via_relay.clone()])).await.expect("timed out").unwrap_err().to_string();
+    assert!(again.contains("not retried"), "{again}");
+    // A new address (say, from a fresh hint) is dialled.
+    let elsewhere: Multiaddr = format!("/ip4/127.0.0.1/tcp/9/p2p/{ghost}").parse().unwrap();
+    let fresh = timeout(T, a.dial(ghost, vec![via_relay, elsewhere])).await.expect("timed out").unwrap_err().to_string();
+    assert!(!fresh.contains("not retried"), "{fresh}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probes_measure_direct_and_relayed_paths() {
+    use libp2p_rtc::probe::{Failure, Path};
+    let mut relay_config = config();
+    relay_config.relay = Some(RelayLimits::default());
+    relay_config.relay_only_when_reachable = false;
+    let (relay, _relay_events) = Node::start(relay_config).await.unwrap();
+    let relay_addr = tcp_addr(&relay.listen_addrs().await.unwrap());
+    relay.add_external_addr(relay_addr.iter().take(2).collect()).await.unwrap();
+    let (buddy, _buddy_events) = Node::start(config()).await.unwrap();
+    let circuit = timeout(T, buddy.reserve(relay_addr)).await.expect("timed out").unwrap();
+
+    // Direct.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let probe = a.probe(buddy.peer_id(), buddy.listen_addrs().await.unwrap()).await;
+    assert_eq!(probe.error, None, "{probe:?}");
+    assert_eq!(probe.path, Some(Path::Direct));
+    assert!(probe.connect_ms.is_some() && probe.rtt_median_ms.unwrap() < 1000.0 && probe.loss == Some(0.0), "{probe:?}");
+    assert!(probe.throughput_kbps.unwrap() > 0);
+    // The buddy takes one probe per peer every few minutes.
+    assert_eq!(a.probe(buddy.peer_id(), vec![]).await.error, Some(Failure::Refused));
+
+    // Through the relay (on loopback, DCUtR then punches a direct path).
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let probe = b.probe(buddy.peer_id(), vec![circuit]).await;
+    assert_eq!(probe.error, None, "{probe:?}");
+    assert!(matches!(probe.path, Some(Path::Relayed | Path::Punched)), "{probe:?}");
+    assert_eq!(probe.relay, Some(relay.peer_id().to_string()));
+
+    // Targets: peers we know but aren't connected to.
+    let (targets, _nat) = b.probe_targets().await.unwrap();
+    assert!(targets.iter().all(|(p, _)| *p != buddy.peer_id() && *p != b.peer_id()), "{targets:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialling_a_connected_peer_returns_at_once() {
+    // As a channel resuming after hole punching does: the peer is connected (directly), and the
+    // addresses we know for it name relays that don't answer. Warming those up first took 10 s
+    // per relay, so the resumed call stayed silent.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    // Accepts TCP connections and never says a word: dials to it hang until they time out.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_relay = Keypair::generate_ed25519().public().to_peer_id();
+    let circuit: Multiaddr =
+        format!("/ip4/127.0.0.1/tcp/{}/p2p/{silent_relay}/p2p-circuit/p2p/{}", silent.local_addr().unwrap().port(), b.peer_id()).parse().unwrap();
+    let started = std::time::Instant::now();
+    timeout(T, a.dial(b.peer_id(), vec![circuit])).await.expect("timed out").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn split_channels_send_and_receive_concurrently() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

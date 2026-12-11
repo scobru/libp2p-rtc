@@ -39,12 +39,16 @@ pub use channel::{
     RESUME_TIMEOUT, WINDOW,
 };
 pub mod metering;
+pub mod probe;
 use metering::{Ledger, Receipt, Terms};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tor;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tor::{OnionConfig, Tor};
+/// A stream through Tor ([`Tor::connect`], [`Tor::serve`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub use arti_client::DataStream as TorStream;
 
 pub use libp2p::identity::Keypair;
 pub use libp2p::{Multiaddr, PeerId};
@@ -57,6 +61,19 @@ const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// How long dialling waits for a relay to tell us our public address before using its circuit.
 const RELAY_WARMUP: Duration = Duration::from_secs(10);
+/// After a failed dial, dialling the peer again on the same addresses fails at once for this long,
+/// doubling per further failure up to `DIAL_BACKOFF_MAX`: apps retrying a peer that's gone would
+/// otherwise cost a relay a circuit request per address each time. New addresses dial at once.
+const DIAL_BACKOFF: Duration = Duration::from_secs(5);
+const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// A peer we failed to dial: see [`DIAL_BACKOFF`].
+struct DialFailure {
+    addrs: HashSet<Multiaddr>,
+    error: String,
+    until: rt::Instant,
+    backoff: Duration,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -308,6 +325,10 @@ enum Command {
     WaitIdentified { peer: PeerId, reply: oneshot::Sender<()> },
     Metering { peer: PeerId, request: metering::Request, reply: oneshot::Sender<Result<metering::Response>> },
     Disconnect(PeerId),
+    /// Dials through `via` may be tried again at once (see [`DIAL_BACKOFF`]): we paid it.
+    ForgetDialFailures { via: PeerId },
+    /// Peers we know addresses of and aren't connected to, and our NAT ([`probe`]).
+    ProbeTargets { reply: oneshot::Sender<(probe::Targets, probe::Nat)> },
     /// Our signed peer record, as a hint.
     Hint { policy: TorPolicy, reply: oneshot::Sender<String> },
     /// A peer's addresses from the peers topic or the DHT; empty if none were found.
@@ -501,6 +522,11 @@ impl Node {
     pub async fn start(config: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
         #[cfg(not(target_arch = "wasm32"))]
         ensure_crypto_provider();
+        #[cfg(not(target_arch = "wasm32"))]
+        let onion_only = config.onion_only;
+        #[cfg(target_arch = "wasm32")]
+        let onion_only = false;
+        let permits = platform::CircuitPermits::default();
         let ledger: Shared<Ledger> = Arc::new(Mutex::new(config.ledger.clone()));
         let relaying = Arc::new(AtomicBool::new(config.relay.is_some() && !config.relay_only_when_reachable));
         #[allow(unused_mut)]
@@ -527,9 +553,9 @@ impl Node {
             cert: cert.clone(),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let mut swarm = build_swarm(&config, &ledger, &relaying, extra).await?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, extra, permits.clone()).await?;
         #[cfg(target_arch = "wasm32")]
-        let mut swarm = build_swarm(&config, &ledger, &relaying)?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, permits.clone())?;
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -574,6 +600,7 @@ impl Node {
         let peer_book: Shared<PeerBook> = Arc::new(Mutex::new(config.peers));
         let mut event_loop = EventLoop::new(swarm, command_rx, events, metering, relay, closed);
         (event_loop.peer_book, event_loop.mesh_peers) = (peer_book.clone(), config.mesh_peers);
+        event_loop.circuit_permits = permits;
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
         let node = Node { peer_id, commands, streams, ledger, meter, protocols: Arc::default(), resumable, relay_book: Arc::default(), relaying, peer_book, tags: Arc::default() };
@@ -589,6 +616,10 @@ impl Node {
             }
             None => event_rx,
         };
+        // An onion-only node's timing would give it away.
+        if !onion_only {
+            probe::serve(&node)?;
+        }
         Ok((node, event_rx))
     }
 
@@ -686,6 +717,11 @@ impl Node {
             };
         }
         self.remember(peer, &addrs);
+        // Connected already (e.g. a channel resuming after hole punching replaced the relayed
+        // connection): nothing to dial, and no relays to warm up, which can take 10 s each.
+        if self.connection_for(peer, policy).await?.is_some() {
+            return Ok(());
+        }
         let (onion, clear): (Vec<_>, Vec<_>) = addrs.into_iter().partition(is_onion);
         if clear.is_empty() {
             return self.dial_once(peer, onion, false).await;
@@ -837,12 +873,13 @@ impl Node {
         let counter = tokio::task::spawn_blocking(move || challenge.solve())
             .await
             .map_err(|e| Error::Metering(format!("proof-of-work task: {e}")))?;
-        // ponytail: blocks the page while solving; a Web Worker if credit purchases get big.
         #[cfg(target_arch = "wasm32")]
-        let counter = challenge.solve();
+        let counter = solve_in_browser(&challenge).await;
         match self.metering(relay, metering::Request::Solution { nonce, counter }).await? {
             metering::Response::Credited { bytes } => {
                 lock(&self.ledger).record_paid(relay, bytes);
+                // It may have refused circuits for our debt: those dials may go again at once.
+                self.command(Command::ForgetDialFailures { via: relay }).await?;
                 Ok(bytes)
             }
             other => Err(Error::Metering(format!("solution not accepted: {other:?}"))),
@@ -904,6 +941,7 @@ async fn build_swarm(
     ledger: &Shared<Ledger>,
     relaying: &Arc<AtomicBool>,
     mut extra: Extra,
+    permits: platform::CircuitPermits,
 ) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
@@ -912,13 +950,11 @@ async fn build_swarm(
     let idle_timeout = config.idle_timeout;
     // The builder's phases have different types; the rest of the chain is identical.
     macro_rules! finish {
-        ($builder:expr) => {
+        ($builder:expr, $relay_client:expr) => {
             $builder
-                .with_relay_client(noise::Config::new, yamux::Config::default)
-                .map_err(|e| setup(&e))?
-                .with_behaviour(|key, relay_client| {
+                .with_behaviour(|key| {
                     let features = Features { hole_punching, upnp, mdns };
-                    behaviour(key, Some(relay_client), relay_limits.as_ref(), ledger, relaying, features)
+                    behaviour(key, Some($relay_client), relay_limits.as_ref(), ledger, relaying, features)
                 })
                 .map_err(|e| setup(&e))?
                 .with_swarm_config(|c| c.with_idle_connection_timeout(idle_timeout))
@@ -940,12 +976,20 @@ async fn build_swarm(
     }
 
     extra.plain_websocket = !config.dns;
+    // The relay client by hand, not the builder's: its transport goes behind the circuit gate.
+    let (relay_transport, relay_client) = relay::client::new(config.keypair.public().to_peer_id());
+    let gated = platform::DialFilter { inner: relay_transport, allow: Box::new(move |a| permits.allows(a)) };
     let builder = libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
         .map_err(|e| setup(&e))?
         .with_quic()
-        .with_other_transport(|key| extra.transport(key))
+        .with_other_transport(|key| {
+            use libp2p::Transport as _;
+            let relayed = secure(gated, key)?;
+            // Circuits first: their addresses start with the relay's, which the others would dial.
+            Ok::<_, BoxError>(relayed.or_transport(extra.transport(key)?).map(|either, _| either.into_inner()).boxed())
+        })
         .map_err(|e| setup(&e))?;
     Ok(if config.dns {
         // Reads the system resolver config; fails where there is none (e.g. the Nix build sandbox).
@@ -955,9 +999,9 @@ async fn build_swarm(
             .map_err(|e| setup(&e))?
             .with_websocket(noise::Config::new, yamux::Config::default)
             .await
-            .map_err(|e| setup(&e))?)
+            .map_err(|e| setup(&e))?, relay_client)
     } else {
-        finish!(builder)
+        finish!(builder, relay_client)
     })
 }
 
@@ -1040,24 +1084,39 @@ fn upgrade_tor(
 /// Browsers dial secure websockets (the only sockets they have) and are reached through relay
 /// circuits; they can't listen, punch holes or relay.
 #[cfg(target_arch = "wasm32")]
-fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>) -> Result<Swarm<Behaviour>> {
+fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>, permits: platform::CircuitPermits) -> Result<Swarm<Behaviour>> {
     use libp2p::Transport as _;
+    type Muxed = libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>;
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
+    // The relay client by hand, not the builder's: its transport goes behind the circuit gate.
+    let (relay_transport, relay_client) = relay::client::new(config.keypair.public().to_peer_id());
     Ok(libp2p::SwarmBuilder::with_existing_identity(config.keypair.clone())
         .with_wasm_bindgen()
         .with_other_transport(|key| {
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                libp2p::websocket_websys::Transport::default()
-                    .upgrade(libp2p::core::upgrade::Version::V1)
-                    .authenticate(noise::Config::new(key)?)
-                    .multiplex(yamux::Config::default())
-                    .boxed(),
-            )
+            let loopback = platform::page_on_loopback();
+            let websocket = platform::DialFilter {
+                inner: libp2p::websocket_websys::Transport::default(),
+                allow: Box::new(move |a| platform::browser_dialable(a, loopback)),
+            };
+            let relayed = platform::DialFilter { inner: relay_transport, allow: Box::new(move |a| permits.allows(a)) };
+            let websocket: Muxed = websocket
+                .upgrade(libp2p::core::upgrade::Version::V1)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+                .boxed();
+            let relayed: Muxed = relayed
+                .upgrade(libp2p::core::upgrade::Version::V1)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+                .boxed();
+            // Circuits first: their addresses start with the relay's, which websockets would dial.
+            Ok::<_, BoxError>(relayed.or_transport(websocket).map(|either, _| either.into_inner()).boxed())
         })
         .map_err(|e| setup(&e))?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
-        .map_err(|e| setup(&e))?
-        .with_behaviour(|key, relay_client| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
+        .with_behaviour(|key| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
         .map_err(|e| setup(&e))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(config.idle_timeout))
         .build())
@@ -1101,14 +1160,26 @@ fn behaviour(
         relay_client: relay_client.into(),
         relay_server: relay_limits
             .map(|l| {
+                // libp2p's default rate limits (per IP: a burst of 60, then one a minute, denials
+                // included) starve every peer behind a shared address (households, CGNAT) as soon
+                // as one of them retries an unreachable peer. Credit meters the relay; these only
+                // stop floods.
+                let n = |v: u32| std::num::NonZeroU32::new(v).expect("non-zero");
                 let mut config = relay::Config {
                     max_circuit_bytes: l.max_circuit_bytes,
                     max_circuit_duration: l.max_circuit_duration,
                     max_circuits: l.max_circuits,
                     max_circuits_per_peer: l.max_circuits_per_peer,
                     max_reservations: l.max_reservations,
+                    reservation_rate_limiters: Vec::new(),
+                    circuit_src_rate_limiters: Vec::new(),
                     ..Default::default()
-                };
+                }
+                // Per peer first: a peer it refuses doesn't use up its address's share.
+                .reservation_rate_per_peer(n(30), Duration::from_secs(2 * 60))
+                .reservation_rate_per_ip(n(120), Duration::from_secs(10))
+                .circuit_src_per_peer(n(30), Duration::from_secs(10))
+                .circuit_src_per_ip(n(300), Duration::from_secs(1));
                 config.reservation_rate_limiters.push(gate(l.terms.clone()));
                 config.circuit_src_rate_limiters.push(gate(l.terms.clone()));
                 relay::Behaviour::new(peer_id, config)
@@ -1153,12 +1224,61 @@ fn behaviour(
                 config.set_publication_interval(Some(discovery::REPUBLISH));
                 // Anyone can PUT; we only store records their peer signed (see on_kad_event).
                 config.set_record_filtering(kad::StoreInserts::FilterBoth);
+                // Only identify adds peers (with their direct addresses): on connect, libp2p would
+                // insert the address we dialled, a relay circuit when that's how we reached them.
+                config.set_kbucket_inserts(kad::BucketInserts::Manual);
                 // Above the 16 KiB default: replies list peers with their addresses, and nodes
                 // from before DHT_PEER_ADDRS listed every address their peers had.
                 config.set_max_packet_size(64 * 1024);
                 kad::Behaviour::with_config(peer_id, kad::store::MemoryStore::new(peer_id), config)
             })
             .into(),
+    }
+}
+
+/// Browsers: solves proof-of-work challenges off the page's thread, e.g. in a Web Worker (the
+/// SDK sets one up). Resolves to the counter, or `None` if it couldn't. Native nodes solve on a
+/// blocking thread and don't use it.
+pub type PowSolver = std::rc::Rc<dyn Fn(metering::Challenge) -> futures::future::LocalBoxFuture<'static, Option<u64>>>;
+
+thread_local! {
+    static POW_SOLVER: std::cell::RefCell<Option<PowSolver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the [`PowSolver`] every node in this page (thread) buys relay credit with.
+pub fn set_pow_solver(solver: PowSolver) {
+    POW_SOLVER.with(|s| *s.borrow_mut() = Some(solver));
+}
+
+/// With the [`PowSolver`] if there is one. Without, or if it fails, in slices on the page's thread
+/// with the event loop running in between: in one go, a large purchase froze the page for
+/// minutes ("Page unresponsive").
+#[cfg(target_arch = "wasm32")]
+async fn solve_in_browser(challenge: &metering::Challenge) -> u64 {
+    // The solver holds JS values, which aren't Send: it runs as a task of its own, and only the
+    // answer crosses over (callers' futures must be Send for native builds).
+    let answer = POW_SOLVER.with(|s| s.borrow().clone()).map(|solver| {
+        let (tx, rx) = oneshot::channel();
+        let solving = solver(challenge.clone());
+        rt::spawn(async move {
+            let _ = tx.send(solving.await);
+        });
+        rx
+    });
+    if let Some(answer) = answer {
+        match answer.await {
+            Ok(Some(counter)) if challenge.is_solved_by(counter) => return counter,
+            got => tracing::warn!(?got, "the proof-of-work solver failed; solving on the page's thread, in slices"),
+        }
+    }
+    const SLICE: u64 = 50_000;
+    let mut start = 0;
+    loop {
+        if let Some(counter) = challenge.solve_in(start, SLICE) {
+            return counter;
+        }
+        start += SLICE;
+        rt::sleep(Duration::ZERO).await;
     }
 }
 
@@ -1231,6 +1351,9 @@ struct EventLoop {
     /// Tells channels a connection to a peer closed (see `channel::Resumable::closed`).
     closed: tokio::sync::broadcast::Sender<PeerId>,
     dials: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>>,
+    /// The addresses of the dials in `dials`, and peers we recently failed to dial.
+    dial_addrs: HashMap<PeerId, HashSet<Multiaddr>>,
+    dial_failures: HashMap<PeerId, DialFailure>,
     reservations: HashMap<PeerId, (ListenerId, Multiaddr, oneshot::Sender<Result<Multiaddr>>)>,
     /// Relayed connections per peer, closed once DCUtR finds a direct path: libp2p-stream picks a
     /// random connection per stream, so leaving them open would keep sending through the relay.
@@ -1254,6 +1377,10 @@ struct EventLoop {
     /// Mesh dials in flight, and peers not to dial for the mesh again until then (see `mesh`).
     mesh_dialing: HashMap<PeerId, rt::Instant>,
     mesh_backoff: HashMap<PeerId, rt::Instant>,
+    /// Hole punches that worked and that failed, for [`probe::Nat`].
+    punches: (u32, u32),
+    /// Peers we may reach through relay circuits (see `platform::CircuitPermits`).
+    circuit_permits: platform::CircuitPermits,
     peer_book: Shared<PeerBook>,
     mesh_peers: usize,
     /// Reservations and circuits we hold for each peer, as a relay.
@@ -1297,6 +1424,8 @@ impl EventLoop {
             events,
             closed,
             dials: HashMap::new(),
+            dial_addrs: HashMap::new(),
+            dial_failures: HashMap::new(),
             reservations: HashMap::new(),
             relayed: HashMap::new(),
             punched: HashSet::new(),
@@ -1310,6 +1439,8 @@ impl EventLoop {
             lan: HashMap::new(),
             mesh_dialing: HashMap::new(),
             mesh_backoff: HashMap::new(),
+            punches: (0, 0),
+            circuit_permits: platform::CircuitPermits::default(),
             peer_book: Arc::default(),
             mesh_peers: 0,
             pex: HashMap::new(),
@@ -1388,6 +1519,20 @@ impl EventLoop {
                 let _ = reply.send(connections);
             }
             Command::Dial { peer, addrs, always, reply } => {
+                if !self.swarm.is_connected(&peer)
+                    && let Some(failed) = self.dial_failures.get(&peer)
+                {
+                    let wait = failed.until.saturating_duration_since(rt::Instant::now());
+                    if !wait.is_zero() && addrs.iter().all(|a| failed.addrs.contains(a)) {
+                        let error = format!("{} (not retried for another {}s)", failed.error, wait.as_secs() + 1);
+                        let _ = reply.send(Err(Error::Dial(peer, error)));
+                        return;
+                    }
+                }
+                self.dial_addrs.entry(peer).or_default().extend(addrs.iter().cloned());
+                if addrs.iter().any(|a| a.iter().any(|p| p == Protocol::P2pCircuit)) {
+                    self.circuit_permits.allow(peer);
+                }
                 let condition = if always { PeerCondition::Always } else { PeerCondition::Disconnected };
                 match self.swarm.dial(DialOpts::peer_id(peer).condition(condition).addresses(addrs).build()) {
                     Ok(()) => self.dials.entry(peer).or_default().push(reply),
@@ -1437,6 +1582,27 @@ impl EventLoop {
             Command::Shutdown(_) => unreachable!("handled in run"),
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer); // Err just means not connected
+            }
+            Command::ForgetDialFailures { via } => {
+                self.dial_failures.retain(|_, f| !f.addrs.iter().any(|a| relay_of(a).is_some_and(|(relay, _)| relay == via)));
+            }
+            Command::ProbeTargets { reply } => {
+                let us = *self.swarm.local_peer_id();
+                let mut targets: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+                for c in self.known_peers() {
+                    if c.peer != us && !self.swarm.is_connected(&c.peer) && !c.addrs.is_empty() {
+                        let addrs = targets.entry(c.peer).or_default();
+                        addrs.extend(c.addrs.into_iter().filter(|a| !addrs.contains(a)).collect::<Vec<_>>());
+                    }
+                }
+                let public = self.swarm.external_addresses().any(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_))));
+                let nat = match self.punches {
+                    _ if public => probe::Nat::Public,
+                    (worked, _) if worked > 0 => probe::Nat::Cone,
+                    (_, failed) if failed > 0 => probe::Nat::Symmetric,
+                    _ => probe::Nat::Unknown,
+                };
+                let _ = reply.send((targets.into_iter().collect(), nat));
             }
             Command::Status { reply } => {
                 let mut connections: Vec<ConnectionInfo> = self.connections.values().cloned().collect();
@@ -1502,6 +1668,8 @@ impl EventLoop {
         match event {
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
                 self.mesh_dialing.remove(&peer_id);
+                self.dial_addrs.remove(&peer_id);
+                self.dial_failures.remove(&peer_id);
                 for reply in self.dials.remove(&peer_id).unwrap_or_default() {
                     let _ = reply.send(Ok(()));
                 }
@@ -1548,6 +1716,13 @@ impl EventLoop {
                 }
                 if self.swarm.is_connected(&peer) {
                     return; // e.g. a losing hole-punch attempt; the peer is reachable
+                }
+                if let Some(addrs) = self.dial_addrs.remove(&peer) {
+                    let now = rt::Instant::now();
+                    self.dial_failures.retain(|_, f| f.until + DIAL_BACKOFF_MAX > now);
+                    let backoff = self.dial_failures.get(&peer).map_or(DIAL_BACKOFF, |f| (f.backoff * 2).min(DIAL_BACKOFF_MAX));
+                    let failure = DialFailure { addrs, error: error.to_string(), until: now + backoff, backoff };
+                    self.dial_failures.insert(peer, failure);
                 }
                 for reply in self.dials.remove(&peer).unwrap_or_default() {
                     let _ = reply.send(Err(Error::Dial(peer, error.to_string())));
@@ -1597,6 +1772,7 @@ impl EventLoop {
             #[cfg(not(target_arch = "wasm32"))]
             BehaviourEvent::Dcutr(dcutr::Event { remote_peer_id, result }) => match result {
                 Ok(_) => {
+                    self.punches.0 += 1;
                     let relayed = self.relayed.get(&remote_peer_id).cloned().unwrap_or_default();
                     if relayed.is_empty() {
                         self.emit(Event::HolePunched { peer: remote_peer_id });
@@ -1608,6 +1784,7 @@ impl EventLoop {
                     }
                 }
                 Err(e) => {
+                    self.punches.1 += 1;
                     // Only relayed: not worth a mesh slot (or relay capacity) again soon.
                     self.mesh_backoff.insert(remote_peer_id, rt::Instant::now() + mesh::BACKOFF);
                     self.emit(Event::HolePunchFailed { peer: remote_peer_id, error: e.to_string() })
@@ -1633,6 +1810,9 @@ impl EventLoop {
                     // naming this peer carries them all.
                     kad.remove_peer(&peer_id);
                     let mut addrs = info.listen_addrs;
+                    // Never relay circuits or onion addresses: every query would dial them, and
+                    // replies would hand them on, through relays (or Tor) for every lookup.
+                    addrs.retain(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_))));
                     addrs.sort_by_key(discovery::rank);
                     for addr in addrs.into_iter().take(discovery::DHT_PEER_ADDRS) {
                         kad.add_address(&peer_id, addr);
@@ -1737,6 +1917,26 @@ impl EventLoop {
 }
 
 impl EventLoop {
+    /// Every peer we know an address of: LAN, peer records, announced relays, PEX, the
+    /// PeerBook and the DHT's routing table. The same peer can appear more than once.
+    fn known_peers(&mut self) -> Vec<mesh::Candidate> {
+        let candidate = |peer: PeerId, addrs: Vec<Multiaddr>, lan: bool| mesh::Candidate { peer, addrs, lan };
+        let mut candidates: Vec<mesh::Candidate> = Vec::new();
+        candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
+        candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
+        candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
+        candidates.extend(self.pex.iter().map(|(p, a)| candidate(*p, a.clone(), false)));
+        candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
+        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
+            for bucket in kad.kbuckets() {
+                for entry in bucket.iter() {
+                    candidates.push(candidate(*entry.node.key.preimage(), entry.node.value.iter().cloned().collect(), false));
+                }
+            }
+        }
+        candidates
+    }
+
     /// Dials a few more peers while we're directly connected to fewer than `mesh_peers`.
     fn grow_mesh(&mut self) {
         let now = rt::Instant::now();
@@ -1764,20 +1964,7 @@ impl EventLoop {
             .copied()
             .chain([us])
             .collect();
-        let candidate = |peer: PeerId, addrs: Vec<Multiaddr>, lan: bool| mesh::Candidate { peer, addrs, lan };
-        let mut candidates: Vec<mesh::Candidate> = Vec::new();
-        candidates.extend(self.lan.iter().map(|(p, a)| candidate(*p, a.clone(), true)));
-        candidates.extend(self.peer_records.iter().filter(|(_, r)| r.fresh()).map(|(p, r)| candidate(*p, r.addrs.clone(), false)));
-        candidates.extend(self.announced.iter().map(|(p, a)| candidate(*p, a.addrs.clone(), false)));
-        candidates.extend(self.pex.iter().map(|(p, a)| candidate(*p, a.clone(), false)));
-        candidates.extend(lock(&self.peer_book).peers.iter().map(|(p, k)| candidate(*p, k.addrs.clone(), false)));
-        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
-            for bucket in kad.kbuckets() {
-                for entry in bucket.iter() {
-                    candidates.push(candidate(*entry.node.key.preimage(), entry.node.value.iter().cloned().collect(), false));
-                }
-            }
-        }
+        let candidates = self.known_peers();
         for (peer, addrs) in mesh::pick(candidates, |p| skip.contains(p), budget, random_u64()) {
             let opts = DialOpts::peer_id(peer).addresses(addrs).condition(PeerCondition::DisconnectedAndNotDialing).build();
             match self.swarm.dial(opts) {
@@ -1831,7 +2018,21 @@ impl EventLoop {
     }
 
     /// Relays (or stops) as our reachability allows: see [`Config::relay_only_when_reachable`].
+    /// A DHT server only with a confirmed address that isn't a relay circuit or an onion address.
+    /// libp2p's automatic mode also counts a reservation's circuit address, which made every node
+    /// behind NAT a server: everyone's queries then dialled it through relay circuits (browsers'
+    /// among them, spending the circuit allowance their calls need). Every node has an onion
+    /// address, so counting those would do the same over Tor. Clients still query and store.
+    fn update_dht_mode(&mut self) {
+        let direct = |a: &Multiaddr| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit | Protocol::Onion3(_)));
+        let server = self.swarm.external_addresses().any(direct);
+        if let Some(kad) = self.swarm.behaviour_mut().kad.as_mut() {
+            kad.set_mode(Some(if server { kad::Mode::Server } else { kad::Mode::Client }));
+        }
+    }
+
     fn update_relaying(&mut self) {
+        self.update_dht_mode();
         let Some((_, only_when_reachable)) = &self.relay else { return };
         let now = !only_when_reachable || self.swarm.external_addresses().any(discovery::publicly_reachable);
         let before = self.metering.relaying.swap(now, Ordering::Relaxed);
@@ -2111,16 +2312,42 @@ impl Node {
             }
             known.extend(addrs.into_iter().filter(|a| !known.contains(a)).collect::<Vec<_>>());
         }
-        let first = self.dial_with(peer, known.clone(), policy).await;
-        if first.is_ok() {
-            return first;
+        if policy != TorPolicy::Auto {
+            let first = self.dial_with(peer, known.clone(), policy).await;
+            if first.is_ok() {
+                return first;
+            }
+            let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known.contains(a)).collect();
+            return match (found.is_empty(), known.is_empty()) {
+                (true, true) => Err(Error::NotFound(peer)),
+                (true, false) => first,
+                (false, _) => self.dial_with(peer, found, policy).await,
+            };
         }
-        let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known.contains(a)).collect();
-        match (found.is_empty(), known.is_empty()) {
-            (true, true) => Err(Error::NotFound(peer)),
-            (true, false) => first,
-            (false, _) => self.dial_with(peer, found, policy).await,
+        // Tor is the last resort after looking the peer up too: what we remember can be stale,
+        // and its record names where it is now (relay circuits, typically). Taking its onion
+        // address first meant channels over Tor, which apps that turned Tor off refuse.
+        let (known_onion, known_clear): (Vec<_>, Vec<_>) = known.into_iter().partition(is_onion);
+        let mut last = None;
+        if !known_clear.is_empty() {
+            match self.dial_with(peer, known_clear.clone(), policy).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
         }
+        let found: Vec<Multiaddr> = self.resolve(peer).await?.into_iter().filter(|a| !known_clear.contains(a) && !known_onion.contains(a)).collect();
+        let (found_onion, found_clear): (Vec<_>, Vec<_>) = found.into_iter().partition(is_onion);
+        if !found_clear.is_empty() {
+            match self.dial_with(peer, found_clear, policy).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        let onion: Vec<Multiaddr> = known_onion.into_iter().chain(found_onion).collect();
+        if !onion.is_empty() {
+            return self.dial_with(peer, onion, policy).await;
+        }
+        Err(last.unwrap_or(Error::NotFound(peer)))
     }
 }
 

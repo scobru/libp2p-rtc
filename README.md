@@ -9,6 +9,9 @@ Browsers run the same node as [`@libp2p-rtc/web`](web/) (wasm, over secure webso
 with the TypeScript API apps use with rtc-node. Publicly reachable nodes get certificates from
 [nodetrust](https://github.com/mkg20001/rust-libp2p-nodetrust) so browsers can dial them.
 
+Site: <https://free-network.github.io/libp2p-rtc/>, with the protocol, the SDK's API reference
+and the call example running in the browser (built by CI from `site/`).
+
 Built as a drop-in for WebRTC in [spore](https://github.com/scobru/spore); see
 [DESIGN.md](DESIGN.md) for the design, status and roadmap.
 
@@ -25,6 +28,10 @@ DHT), picks relays and keeps channels running. Once it's publicly reachable over
 UPnP or `--external-ip`) it relays for others too; `--is-relay` makes it a relay regardless (NixOS module:
 `nixosModules.relay`). Its admin web UI (status, connection graph, settings) is on the same port:
 `http://127.0.0.1:7700/`. For development, `overmind start` runs it under `cargo watch`.
+
+Nodes measure how they reach random peers and send the results, anonymously and over Tor, to
+the lag collector ([`collector/`](collector/), PROTOCOL.md *Lag reports*); `--report false` keeps
+them local. The figures: <https://libp2p-rtc-lag.mkg20001.net/>.
 
 Every push to `trunk` publishes static binaries for Linux, macOS and Windows as the
 [`nightly`](https://github.com/free-network/libp2p-rtc/releases/tag/nightly) release. Those
