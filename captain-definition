@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 2,
+  "dockerfileLines": [
+    "FROM ghcr.io/scobru/libp2p-rtc:nightly",
+    "CMD [\"--is-relay\", \"--port\", \"4001\", \"--ws-listen\", \"0.0.0.0:7700\"]"
+  ]
+}

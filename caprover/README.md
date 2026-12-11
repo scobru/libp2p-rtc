@@ -20,3 +20,12 @@ Or with Docker Compose directly: `docker compose -f caprover/docker-compose.yml 
 
 Check the node is reachable: its multiaddrs (including the relay address) are
 written to `/data/addrs`, and the API on port 7700 answers WebSocket requests.
+
+## Deploy from git (captain-definition)
+
+The repo root `captain-definition` wraps the nightly image and sets the relay
+CMD, so CapRover can deploy straight from this branch (App -> Deployment ->
+Method 3, repo `scobru/libp2p-rtc`, branch `caprover-relay`) or with
+`caprover deploy`. Set the container HTTP port to `7700`, and still do the
+Ports and Persistent directories steps above (UDP 4001 cannot go through the
+CapRover proxy; publish it on the host).
