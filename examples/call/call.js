@@ -83,6 +83,7 @@ function nameOf(peer) {
 
 async function connect() {
   const inPage = nodeUrl === 'browser';
+  $('identities').hidden = !inPage; // a local rtc-node is the identity, whatever the browser
   $('status').textContent = inPage ? 'starting the node in this page…' : `connecting to ${nodeUrl}…`;
   try {
     node = inPage ? await startInPage(params) : await RtcNode.connect(nodeUrl, {
@@ -161,7 +162,11 @@ async function answerRing(accept) {
 /** Invites `peer` into our call, starting one (as its moderator) if we're not in any. */
 async function invite(peer, hint) {
   peer = peer.trim();
-  if (!peer || peer === node.peerId) return;
+  if (!peer) return;
+  if (peer === node.peerId) {
+    alert("That's your own ID. To call yourself, open this page as a second identity: another node, or in browser mode another browser, profile or incognito tab.");
+    return;
+  }
   if (!call) await startCall();
   invites.set(peer, { status: 'calling…' });
   render();
