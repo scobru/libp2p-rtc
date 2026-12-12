@@ -2,7 +2,8 @@
 
 A WebRTC-like peer link on [rust-libp2p](https://github.com/libp2p/rust-libp2p): direct or
 relayed connections, NAT hole punching (DCUtR), relays metered by signed byte receipts with
-proof-of-work repayment, reliable message channels, and Tor (always on)
+proof-of-work repayment, reliable message channels, live streams to many listeners that relays
+copy from one upload (replicator streams), and Tor (always on)
 (Arti onion services) with an onion-only privacy mode.
 
 Browsers run the same node as [`@libp2p-rtc/web`](web/) (wasm, over secure websockets),
@@ -41,11 +42,15 @@ channel is open (after a day at the latest)
 (`--auto-update false` turns this off; `rtc-node update` updates once). Builds from source never
 update themselves. The NixOS module seeds the nightly into its state dir and lets it update itself.
 If the node stops on a fatal error or panic, it checks for a newer nightly first and restarts
-into it if there is one.
+into it if there is one. A freshly updated binary is on trial for 10 minutes: if it crashes, or is
+killed and started again, in that time, the node puts the previous binary back and skips that
+release until the next one. `rtc-node --version` and the admin page show the commit a release
+binary was built from.
 
-The same binaries are published as container images, `ghcr.io/free-network/libp2p-rtc:nightly`
-(linux/amd64, linux/arm64, windows/amd64), which don't update themselves; see
-[`examples/docker`](examples/docker) for a node and a relay with Docker Compose.
+The same binaries are published as container images (linux/amd64, linux/arm64, windows/amd64):
+`ghcr.io/free-network/libp2p-rtc:nightly` updates itself the same way, and `:immutable` (or
+`:<commit>`) never does; see [`examples/docker`](examples/docker) for a node and a relay with
+Docker Compose.
 
 Release binaries also send crash reports to the project's Sentry: panics, rtc-node's own errors
 and warnings, and the error it exits with. They don't send the host name, and nodes in
@@ -56,6 +61,10 @@ them to another Sentry project, and turns them on in builds from source.
 `rtc-node`, with Playwright tests.
 
 `rtc-demo` (`src/bin/rtc-demo.rs`) runs a tiny signalling server and echo peers for the NixOS VM test.
+
+Contributors: [`docs/slides/design.md`](docs/slides/design.md) is a slide deck (Marp + Mermaid) on
+the protocol and the moving parts. Build it with `nix develop .#slides -c docs/slides/build.sh`
+(HTML and PDF in `docs/slides/out/`) or `nix build .#slides`.
 
 ## License
 
