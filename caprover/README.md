@@ -29,3 +29,15 @@ Method 3, repo `scobru/libp2p-rtc`, branch `caprover-relay`) or with
 `caprover deploy`. Set the container HTTP port to `7700`, and still do the
 Ports and Persistent directories steps above (UDP 4001 cannot go through the
 CapRover proxy; publish it on the host).
+
+## Gotchas
+
+- **Persist `/data`.** Without a volume the identity key is recreated on every
+  deploy, so the relay gets a new peer ID each time. Log line to look for:
+  `created a new identity` (should appear only on the first start).
+- **`--external-ip`** (set in `captain-definition` / the compose file) must be
+  the server's public IP. Without it the node logs
+  `not announcing: no external address yet`. With it you should see
+  `public address addr=/ip4/<IP>/udp/4001/...`.
+- Deploying from git rebuilds from `captain-definition`; the compose file is
+  only used by `docker compose`.
