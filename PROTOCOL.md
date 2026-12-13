@@ -24,9 +24,13 @@ There are two layers:
   one, `open` fails with `unsupported_protocol`.
 - **Channel**: one logical, reliable, ordered, bidirectional pipe on a protocol. Its id is a `u32`
   assigned by the node and unique within the session, for inbound and outbound channels alike.
-  The `framing` setting picks one of two kinds:
+  The `framing` setting picks one of three kinds:
   - `messages` (default): messages up to 16 MiB. The channel survives connection loss, hole
     punching and relay changes (see *Resumption*). Only libp2p-rtc peers speak this framing.
+  - `live`: `messages`, except that our sends never wait, for live audio and video. While the
+    peer is behind (the window is full), they wait in a queue of at most `window` messages and
+    `windowBytes`, and the oldest are dropped to make room; the peer gets a `gap` event for
+    them. The setting is about our sends only: the peer may use either.
   - `raw`: the libp2p stream's bytes as they are, for talking to other libp2p implementations'
     protocols. It dies with its connection.
 - **Lifetime**: protocols and channels belong to their session. When the WebSocket closes, the
@@ -62,19 +66,21 @@ back in any order. `hello` must be the first request; anything sent before it is
 
 | op | params | ok |
 |---|---|---|
-| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window}` |
+| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes}` |
 | `get_node_hint` | | `hint` |
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
 | `open` | `peer`, `protocol`, `hint?`, `framing?`, `kind?`, `purpose?` | `ch` |
-| `publish` | `relays?`, `via?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
+| `publish` | `relays?`, `via?`, `mirrors?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
 | `subscribe` | `ticket` | `ch`: a live stream, receive-only |
+| `set_header` | `ch`, `header` (base64) | `{}`: the publication's header (see *Replicator streams*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
 | `graph` | | `svg`: the connection graph as a standalone SVG document |
 
-- `framing` is `"messages"` (default) or `"raw"`. On `register` it applies to inbound channels.
+- `framing` is `"messages"` (default), `"live"` or `"raw"`. On `register` it applies to inbound
+  channels.
 - `kind` is reserved. The only accepted value is `"stream"` (the default); any other value fails
   with `unsupported_kind`. Unreliable datagrams would need datagram support in `libp2p-quic`
   (0.14 turns it off) and would work only on direct QUIC connections.
@@ -107,7 +113,11 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
 {"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
-{"ev":"gap","ch":5,"lost":3}          // a subscription lost 3 frames before the next one
+{"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
+{"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
+{"ev":"header","ch":5}                // the next binary frame on ch 5 is the publisher's header
+{"ev":"gap","ch":5,"lost":3}          // 3 frames were lost before the next one (a subscription,
+                                      // or a live channel's peer dropped them)
 {"ev":"node","event":{"type":"connected","peer":"…","relayed":true,"addr":"…"}}
 ```
 
@@ -117,9 +127,11 @@ have to act on them.
 
 ### Flow control
 
+- **Live channels** take every frame at once: credit comes back as soon as the node has it.
 - **Client → node: credit.** Each channel starts with `window` frames of credit (16). The node
   returns credit once a frame has entered the channel's send window, which only has room after
-  the peer's app has read earlier messages. Sending a frame without credit is a protocol error,
+  the peer's app has read earlier messages: at most `window` messages and `windowBytes` (4 MiB)
+  unread, though a larger message goes alone. Sending a frame without credit is a protocol error,
   and the node closes the session. A channel holds at most `window` frames from the client
   plus `window` unacknowledged messages.
 - **Node → client: no credit.** The node writes as fast as the client reads. A slow client stalls
@@ -133,6 +145,7 @@ Request errors: `bad_request`, `bad_hint`, `not_found`, `dial_failed`, `open_fai
 `unsupported_kind`, `no_credit`, `shutdown`, `internal`, and in version 2 `tor_policy`.
 
 `closed` errors: `reset`, `resume_timeout`, `protocol_error` (the peer broke the wire format),
+`peer_shutdown` and `peer_restarting` (the peer's node stopped; it said whether it'll be back),
 `io` (raw streams).
 
 The session ends with a WebSocket close frame on protocol violations (`1008`: a request before
@@ -148,7 +161,7 @@ picks the identities it uses in `hello`:
 → {"id":1,"op":"hello","version":2,"regular":{"tor":true},"onionOnly":true}
 ← {"id":1,"ok":{"regular":{"peerId":"12D3…A","hint":"rtc1.…"},
                 "onion":{"peerId":"12D3…B","hint":"rtc1.…"},
-                "limits":{"maxMessage":16777216,"window":16}}}
+                "limits":{"maxMessage":16777216,"window":16,"windowBytes":4194304}}}
 ```
 
 - **`regular`**: the node's own identity. `{"tor": true}` (the default) uses Tor as the last
@@ -284,25 +297,35 @@ for it.
 
 - **`publish`** picks relays (our reserved ones first, then announced and known ones that
   replicate) or uses `via`, relay addresses ending in `/p2p/<relay>`. `relays` (1 to 4, default
-  1) is how many carry the stream. The reply's `ticket` (`rts1.…`) is what subscribers need:
+  1) is how many we upload to. `mirrors` (0 to 8, default 0) is how many more relays copy the
+  stream from those, relay to relay, for more listeners than one relay takes (64 each); they
+  need `/replicate/2`. All of them are in the ticket. The reply's `ticket` (`rts1.…`) is what subscribers need:
   the stream's id, its key and the relays' addresses. Share it like a hint. Whoever has it can
   listen.
 - **Sending:** binary frames on the channel as usual, at most 65508 bytes each, with the usual
   credit. Credit comes back once the node has handed the frame to the relays.
 - **`close`** ends the stream: subscribers get `eof` once the frames before it are out.
+- **`set_header`** (at most 65508 bytes, after the frames sent before it): relays keep the latest
+  header and send it to each new subscriber before any frame, for codec setup or the latest
+  keyframe, and to current subscribers when it changes. Subscribers see a `header` event, then the header as a binary frame: first, and again after
+  moving to another relay. Relays that only speak `/replicate/1` don't keep it.
+- **Who listens:** `subscribed` and `unsubscribed` events name each subscriber's PeerId, on any
+  of the stream's relays, once per peer. A relay that predates them doesn't say.
 - **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
   event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
   over again there, and subscribers see only a `gap`.
-- **`subscribe`** fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
+- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
   ticket has the stream). Frames arrive as binary messages, losses as `gap` events, the end as
   `eof` then `closed`. If the relay connection breaks, the node subscribes again on the
   ticket's relays for a minute before the channel closes with `replicate_failed`. Sending on a
   subscription is a protocol error.
 - **Cost:** the relay charges the publisher for what it uploads and each subscriber for what it
   receives, from the same credit as relayed circuits. It asks for proof-of-work once credit runs
-  low, before frames are dropped; the node pays by itself.
+  low, before frames are dropped, and again every 10 s while it stays short. The node pays by
+  itself, in the background so frames keep coming: what the relay says it owes, at least 64 MiB
+  (browsers 64 MiB at a time).
 
-**Wire** (`/libp2p-rtc/replicate/1`), for other implementations: messages of `u8 kind`, `u32
+**Wire** (`/libp2p-rtc/replicate/1` and `/2`), for other implementations: messages of `u8 kind`, `u32
 len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 
 | kind | name | from | payload |
@@ -313,10 +336,23 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 4 | `ERROR` | relay | `taken`, `full`, `unknown` or `off`, then the stream closes |
 | 5 | `DATA` | publisher, relay | one frame, forwarded unchanged |
 | 6 | `END` | relay | the publisher closed its stream |
-| 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`) |
+| 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`). `u64` BE: what the peer owes beyond what it gave (empty from older relays). Sent again every 10 s while credit stays short |
+| 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
+| 9 | `LEFT` | relay | to the publisher: that subscription ended |
+| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes |
+| 11 | `MIRROR` | publisher | (`/2` only, first message) `id ‖ (u16 len ‖ multiaddr)…`: subscribe to stream `id` on the relay at those addresses and copy it. `OK`, or `ERROR` `taken`, `full` or `upstream` |
 
+- **Versions:** relays serve `/1` and `/2`; publishers and subscribers try `/2` first. `/2` adds
+  `HEADER`, which relays send only to `/2` subscribers, and `MIRROR`. Relays ignore kinds they
+  don't know from a publisher.
+- **Mirrors:** the relay asked to `MIRROR` subscribes upstream like anyone, pays the upstream
+  relay for what it receives, and charges the publisher for it like an upload. Its room belongs
+  to the publisher, who gets `JOINED`, `LEFT` and `PAY` on the `MIRROR` stream and sends nothing
+  more on it. The mirror ends when the upstream stream ends or breaks, or the publisher closes
+  its `MIRROR` stream; a `CREATE` of the publisher's for the same id takes the room over.
 - **Frames:** inside `DATA`, `u64 seq ‖ u32 epoch` (the nonce, in clear) then ChaCha20-Poly1305
-  ciphertext under the ticket's key. `seq` counts from 0 per publication, and `epoch` is
+  ciphertext under the ticket's key. Headers are sealed the same way with the top bit of `seq`
+  set, counting their own sequence. `seq` counts from 0 per publication, and `epoch` is
   random per publication. A subscriber reports the gaps in `seq` as lost frames, and drops
   frames it has seen.
 - **Ownership:** the relay ties an id to the peer that created it; another peer's `CREATE` gets
@@ -347,19 +383,27 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 | `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
 | `4` RESET | empty: abort the channel |
+| `5` SKIP | `u64 BE`: the sender dropped this many messages here (live). Counts as one frame |
+| `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
   An acceptor answers RESET if the protocol isn't accepted any more.
 - DATA and FIN frames are numbered implicitly per direction from 0. FIN counts as a frame. The
   numbering continues across streams.
 - The sender keeps every DATA and FIN frame until it's acknowledged, and has at most `window`
-  unacknowledged DATA frames.
+  (16) unacknowledged DATA frames holding at most `windowBytes` (4 MiB); a larger message goes
+  out alone.
 - The receiver acknowledges frames once its app has *read* them, not on arrival. That way the
   sender's window also bounds what waits unread at the receiver. It sends ACK at least every
-  `window / 2` frames, and as soon as its app has read everything that arrived.
+  `window / 2` frames or `windowBytes / 2` bytes read, and as soon as its app has read everything that arrived.
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.
 - Like TCP, DATA that arrives after the app dropped its reader is answered with RESET.
+- A live sender takes queued messages into the window as acknowledgements make room, oldest
+  first, sending SKIP before the next DATA when it dropped some. A FIN waits for the queue.
+- A node that shuts down or restarts sends GOAWAY on every channel first, so its peers don't
+  wait for a resumption that can't come. Older nodes don't know the frame and see a broken
+  stream instead.
 
 ### Resumption
 
@@ -393,7 +437,9 @@ The node makes the reachability decisions itself:
   with proof-of-work: a debt is settled with one challenge, which a relay allows beyond its
   `max-pow-bytes` up to what the payer owes it. A challenge carries the issuing relay's and the payer's peer IDs, both
   covered by the hash; the node solves only challenges issued by the relay it asked, for itself.
-  There's no budget limit yet.
+  It solves at most 2^31 hashes (about 2 CPU-minutes) per relay per hour, checked before
+  solving; past that it stops paying that relay, and ranks it with the failing ones, until the
+  hour is over.
 - **Connections** close on the idle timeout. Apps don't disconnect peers.
 - **Hole punching.** When DCUtR succeeds, the relayed connection is closed, and its channels
   resume on the direct one.
@@ -412,7 +458,92 @@ The node makes the reachability decisions itself:
   how it joins the announcement topic. After a failed dial or reservation a relay is left alone
   for 30 s, doubling per further failure up to an hour, and ranks after relays that aren't
   failing. A relay that hasn't announced or been reachable for 7 days, or has failed for a day
-  without a success, is dropped; built-in relays are never dropped.
+  without a success, is dropped; built-in relays are never dropped. Those clocks only run while
+  the node has a connection to a public address (IP, DNS name or onion; LAN peers don't count):
+  offline, every relay looks dead. Back after more than a minute without one (offline, or not running), it ends every backoff and doesn't count
+  the gap.
+- **Relay announcements**, gossipsub topic `/libp2p-rtc/relays/1`: a relay with a confirmed
+  public address publishes a signed envelope (domain `libp2p-rtc-relay-announcement`, payload
+  type `/libp2p-rtc/relay-announcement/1`), JSON `{seq, addrs, limits, load, family}`: `seq` its
+  unix seconds (dropped after 5 minutes), `addrs` its dialable addresses, `limits` its
+  `RelayLimits`. It publishes every 60 s, when a peer subscribes and when its `load` changes, at
+  most every 10 s.
+  - `load` is `none`, `moderate` (past 80% of any of its limits: reservations, circuits,
+    replicator streams or their queue memory) or `severe` (past 90%); it drops back only below
+    70% and 80%. Older nodes send none, read as `none`.
+  - `family`, optional, is the relay operator's: `{key, sig}`, a protobuf-encoded public key the
+    operator's relays share and its signature over `libp2p-rtc-family` followed by the relay's
+    peer id bytes. One that doesn't check out is ignored. The family's id is its key's peer id.
+- **Diversity.** Relays and peers are grouped by their public addresses: an IPv4 /16, an IPv6
+  /32 (IPv4-mapped IPv6 as IPv4), a DNS name, and a relay also by its family. Loopback, private,
+  link-local, CGNAT, onion and circuit addresses are in no group. The node reserves on relays in
+  groups apart from those it holds, and a replicator stream goes to relays apart from each other,
+  falling back to the others when nothing else works. Mesh dials go to new groups first. The
+  relay list takes at most 4 relays per group from announcements (built-in relays and relays it
+  has reached don't count), and the peer book keeps at most 2 peers per group.
+- **Load.** A `severe` relay gets no new reservations or replicator streams (those it carries
+  stay), and refusing one doesn't count against its score; `moderate` relays rank after the
+  rest. A `severe` announced more than 5 minutes ago counts as `moderate`.
+- **Too few relays.** While it holds fewer reservations than it wants (2) and knows too few
+  relays to try, the node asks its connected peers for the relays they know (at most once a
+  minute, each peer at most every 10 minutes), and failing relays back off at most 5 minutes
+  instead of an hour. It looks at reservations again at once when it connects to a relay or
+  hears of a new one.
+- **Relay scores.** The node scores how each relay treats it: a reservation accepted, a stream
+  taken, proof-of-work credited in full count as good; a reservation refused while connected
+  (0.5), a replicate stream cut while the connection stays up (1), and proof-of-work rejected or
+  credited short (3) count as bad. So do the node's own tests (below): a pass is good, a
+  failure bad (1). The score is (good + 1) / (good + bad + 2), every event's
+  weight halving after 3 days. Below 0.5 with 10 events' weight of evidence a relay is
+  **demoted** (ranks last); below 0.2 with 20, the bad events spread over an hour or more, it's
+  **flagged** and not used for reservations or publishing until it recovers. The user can
+  **block** a relay (admin API, `Node::block_relay`): never used, never forgotten. Relays an app
+  names in `publish`'s `via` are used regardless. Design: `plans/trust.md`.
+- **Relay tests**, `/libp2p-rtc/relay-test/1` (after I2P's tunnel tests). About every 10
+  minutes (plus up to a third at random) the node tests each relay it holds a reservation on,
+  unless a circuit runs through it right now. It asks a peer it's directly connected to (a
+  helper; peers in other subnets than the relay first, up to 4) to dial its circuit address
+  through the relay and send a nonce there. Raw streams; each starts with a kind byte:
+  - `1` (ask, on the direct connection): `u16 len (BE) | circuit address bytes | 16-byte
+    nonce`. The helper dials only `/…/p2p/<relay>/p2p-circuit/p2p/<asker>`, each (asker, relay)
+    at most every 10 minutes. It reaches the relay directly, dials the circuit next to its
+    direct connection, sends the nonce on it, and answers one byte: `0` sent, `1` the relay
+    wouldn't carry the circuit, `2` couldn't reach the relay, `3` declined.
+  - `2` (nonce, on the connection through the relay): the 16-byte nonce, then 64 KiB.
+
+  A nonce arriving on a connection the relay carries passes the test. A helper that answered
+  `0` or `1` without one arriving counts as a failure; two helpers failing fail the test, so
+  one lying helper (or one out of credit with the relay) can't. `2` and `3` give no verdict.
+- **Replicator canaries.** A publisher with 2 or more relays listens to its own stream through
+  each of them for 30 s about every 10 minutes. A relay that lost frames while another lost none
+  counts a failure (1), one that lost none a pass; if none was clean, nothing counts.
+- **Web of trust.** The node's user (`trust.json`, the admin UI) trusts peers to judge relays,
+  each with a weight from 1 to 100, or distrusts them (0, never signed or shown to anyone). The node signs each as a trust edge (a signed envelope,
+  domain `libp2p-rtc-trust`, payload type `/libp2p-rtc/trust/1`, JSON `{truster, trusted,
+  weight, issued, expires}`, valid a year and signed again at every start and change). It asks
+  each peer it trusts for its edges when it connects to it and every 10 minutes, on
+  `/libp2p-rtc/trust-exchange/1`: request-response with CBOR bodies, the request its own signed
+  edge to the responder as a byte string, the answer the responder's edges as byte strings. A
+  node answers only a peer whose edge checks out (signed by the asker, naming the responder),
+  otherwise with nothing; its answer replaces what it said before. A peer counts its weight / 100
+  if the user set one (0 for a distrusted peer), whatever trusted peers say of it; otherwise half
+  the product of the weights on its best second hop; nothing beyond 2 hops counts. Design: `plans/trust.md`.
+- **Relay flags**, gossipsub topic `/libp2p-rtc/relay-flags/1`: a node's signed opinion of a
+  relay (domain `libp2p-rtc-relay-flag`, payload type `/libp2p-rtc/relay-flag/1`, JSON
+  `{flagger, relay, kind, score, evidence, issued, expires, proof}`). `kind` is `scored` (its
+  relay score flagged the relay), `blocked` (its user blocked it), `cleared` (it takes an earlier
+  flag back) or `contradiction` (`proof` holds two announcements the relay signed with the same
+  timestamp and different limits). A node publishes its flags when they change and every 30
+  minutes while they stand; they expire after a week. It never passes on others' flags as its
+  own. Every node forwards flags; each keeps only those from peers in its trust set (and
+  contradictions, which it checks), the newest per flagger. Counting: any flag that counts
+  **demotes** the relay; flags weighing 1 or more in total (one fully trusted peer, or two a hop
+  further) make the node **avoid** it, unless its own score for the relay is above 0.8 with 20
+  events' weight; a contradiction weighs 1 for everyone.
+- **Relay exchange**, `/libp2p-rtc/relay-exchange/1`: request-response with CBOR bodies. The
+  request is `null`; the answer is up to 32 byte strings, signed relay announcements: the
+  responder's own, if it's a relay, and the fresh ones it has heard. Each is checked like one
+  heard on the relay topic.
 - **Discovery**, below.
 
 Bootstrap relays:
@@ -447,12 +578,20 @@ the DHT routing table). If that fails, it takes the cached flooded record or loo
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
 loopback addresses; DCUtR upgrades a relayed connection to a direct one.
 
-**Peer exchange**, `/libp2p-rtc/pex/1`, is a libp2p request-response protocol with CBOR bodies.
-The request is `null`. The answer is up to 16 `[peer id, [address, ...]]` pairs from the
-responder's peer book: the most recently seen peers, without the asker, on circuit, public and DNS
-addresses only. The pairs aren't signed. Dials authenticate the peer id, so a wrong address only
-fails. Nodes looking for mesh peers ask once per connection and keep at most 8 addresses for each
-of 16 peers.
+**Peer exchange** is a libp2p request-response protocol with CBOR bodies. The request is `null`.
+Nodes looking for mesh peers ask once per connection, on `/2` if the peer speaks it; every node
+answers both.
+
+- **`/libp2p-rtc/pex/2`:** the answer is up to 16 signed peer records (byte strings, the same
+  envelopes as above) of the most recently seen peers in the responder's peer book, without the
+  asker. Peers it has no fresh record for are left out. Each is checked like a flooded record:
+  signed by its peer, fresh, and kept only if newer than what we have. Nobody can make a node
+  believe addresses a peer never claimed. A node takes at most 2 peers per subnet (see
+  *Node behaviour*, "Diversity") from one answer, on either version.
+- **`/libp2p-rtc/pex/1`**, for older nodes: up to 16 `[peer id, [address, ...]]` pairs from the
+  same peers, on circuit, public and DNS addresses only. The pairs aren't signed. Dials
+  authenticate the peer id, so a wrong address only fails. A node keeps at most 8 addresses
+  for each of 16 peers.
 
 A node's record (flood, DHT) names at most 32 of its addresses, in that order, with IPv4
 and IPv6, QUIC and TCP taking turns within each class: hosts with many IPv6 addresses would
@@ -467,7 +606,22 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 
 - `GET /admin` returns the config path, the config file's settings, the flags, the effective
   settings, `status`, credit `balances` per peer, the bootstrap relays, addresses, the hint, and
-  the counts of sessions and open channels (`channels`).
+  the counts of sessions and open channels (`channels`), and `relayBook`: every relay the node
+  knows, with its `standing` (`good`, `demoted`, `flagged`, `avoided`, `blocked`), `score`,
+  `evidence`, `flags` (the flags against it that count for us: flagger, kind, weight), `load`
+  and `family` (from its announcement); `relayDecisions`: the latest 50 relay choices, each
+  `{at, kind, candidates, picks}`: `kind` `reserve` or `stream`, `candidates` the best 8 in the
+  order tried with their rank keys (`relay`, `behind`, `load`, `credit`, `rtt_ms`, `groups`),
+  `picks` the relays tried with `ok`, `held_secs` once one that worked ended (the reservation, or
+  for a stream our connection to the relay), and `bytes` and `bytes_per_sec`: what the relay
+  carried for us since the pick, through its circuits (counted by the connection a stream runs
+  on, else for peers reachable only through it) and on streams with it, both ways
+  (see *Node behaviour*, "Relay scores"), and `trust`: `trusted` (peer → weight), `weights`
+  (how much each peer within 2 hops counts, 0 to 1) and `edges` (see "Web of trust"), and
+  `trustSuggestions`: up to 10 peers the user might trust, `{peer, trusted_by, weight, bytes,
+  last_seen}`: peers that peers it trusts trust, and peers apps exchanged at least 64 KiB with on
+  channels since start (not relays), never ones it already trusts or distrusts. The node never
+  trusts them on its own; the admin UI offers Trust, Distrust and Hide for each.
 - `GET /` is the admin web UI: an overview, the connection graph, peers, known relays,
   addresses and the hint, a relaying switch, and a form for every setting. It's plain HTML and
   JavaScript (`src/bin/rtc-node/ui/`) on top of the endpoints here. It asks for the admin token
@@ -477,6 +631,11 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
   credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
+- `PUT /admin/trust/<id>` with `{"weight": 0..100}` trusts a peer to judge relays (0
+  distrusts it), `DELETE` forgets it (`204`); saved to `trust.json` at once. Only here and in the file: no client-protocol
+  request changes trust.
+- `POST /admin/relays/<id>/block` blocks a relay, `DELETE` unblocks it (`204`); saved to
+  `relays.json` at once. Blocking disconnects it.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
   with `1012` and reconnect. The reply lists keys that flags override, since those don't change.
@@ -498,7 +657,9 @@ lists them all:
 - **Relaying for others:** `is-relay` (unset: while a public IP address is confirmed; `true`:
   always; `false`: never) plus its limits (`max-circuit-bytes`, `max-circuit-secs`,
   `max-circuits`, `max-circuits-per-peer`, `max-reservations`, `free-allowance`,
-  `pow-bytes-per-hash`, `max-pow-bytes`). `replicate` (default on) serves replicator streams
+  `pow-bytes-per-hash`, `max-pow-bytes`). `relay-family-key`: the operator's family key file,
+  created if missing (default `<state-dir>/family.key` if it exists); copy it to the operator's
+  other relays. `replicate` (default on) serves replicator streams
   while relaying; `replicate-rate` caps their bytes per second to subscribers (default unlimited).
 - **Browsers:** `nodetrust` (default on, never in onion-only mode), `nodetrust-issuer`,
   `wss-listen` (default `/ip4/0.0.0.0/tcp/4443/tls/ws`). See *Secure websockets*.
@@ -531,10 +692,12 @@ websockets and reached through relay circuits. Its default bootstrap relay is th
 |---|---|
 | `config.json` | settings (see *Configuration*), also written by the admin API |
 | `identity.key` | protobuf-encoded libp2p keypair |
+| `family.key` | optional: the relay operator's family key, protobuf-encoded (see `relay-family-key`) |
 | `ledger.json` | credit balances (`Ledger`), saved on change and on shutdown |
-| `relays.json` | known relays: addrs, limits, last seen, last reachable, recent failures |
+| `trust.json` | whom the user trusts to judge relays: peer id → weight (1 to 100; 0 distrusts) |
+| `relays.json` | known relays: addrs, limits, load, family, last seen, last reachable, recent failures, score, blocked; when we last had a connection to a public address |
 | `nodetrust/` | the nodetrust certificate (`cert.json`) and its key (`tls.key`) |
-| `peers.json` | the last 64 peers we were connected to and their addresses (`PeerBook`), to rejoin through |
+| `peers.json` | the last 64 peers we were connected to (at most 2 per subnet) and their addresses (`PeerBook`), to rejoin through |
 | `addrs` | with public addresses: dialable addresses, one per line (for relay operators) |
 | `tor/` | Arti state: Tor guards, directory cache, the onion service's key |
 | `probes.jsonl` | the lag probes of the last week, one JSON object per line (see *Lag reports*) |
@@ -608,7 +771,7 @@ hours in which at least 3 reporters ran it.
 
 ```
 → {"id":1,"op":"hello","version":1}
-← {"id":1,"ok":{"peerId":"12D3A…","hint":"rtc1.CiQIARIg…","limits":{"maxMessage":16777216,"window":16}}}
+← {"id":1,"ok":{"peerId":"12D3A…","hint":"rtc1.CiQIARIg…","limits":{"maxMessage":16777216,"window":16,"windowBytes":4194304}}}
 → {"id":2,"op":"register","protocol":"/spore/radio/1"}
 ← {"id":2,"ok":{}}
 → {"id":3,"op":"open","peer":"12D3B…","protocol":"/spore/radio/1","hint":"rtc1.…"}   // hint optional

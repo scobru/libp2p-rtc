@@ -1,6 +1,6 @@
 //! One WebSocket client: requests, events, and its protocols and channels (PROTOCOL.md).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +9,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt};
 use libp2p_rtc::{
     Channel, ChannelState, CloseReason, Error, Frame, Node, PeerId, PublishOptions, Publication, RawStream, Subscription, Ticket, TorPolicy,
-    MAX_MESSAGE, WINDOW,
+    MAX_MESSAGE, WINDOW, WINDOW_BYTES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -59,6 +59,8 @@ impl From<CloseReason> for ApiError {
             CloseReason::ResumeTimeout => "resume_timeout",
             CloseReason::Protocol(_) => "protocol_error",
             CloseReason::Closed => "closed",
+            CloseReason::PeerShutdown { restarting: false } => "peer_shutdown",
+            CloseReason::PeerShutdown { restarting: true } => "peer_restarting",
         };
         api_error(code, reason)
     }
@@ -125,8 +127,18 @@ impl Onion {
     }
 }
 
+/// How a channel's frames map to the stream (PROTOCOL.md, "Model").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Messages,
+    /// Messages, but sending never waits: the oldest unsent are dropped when the peer is behind.
+    Live,
+    Raw,
+}
+
 enum Opened {
-    Messages(Channel),
+    /// `true`: live framing.
+    Messages(Channel, bool),
     Raw(RawStream),
     /// Send-only: a stream we publish through relays.
     Publication(Publication),
@@ -150,6 +162,8 @@ enum Ctl {
 
 enum WriteCmd {
     Data(Bytes),
+    /// Publications only: `set_header`.
+    Header(Vec<u8>),
     Close,
     Reset,
 }
@@ -160,6 +174,7 @@ struct ChanEntry {
     reader: AbortHandle,
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
+    publication: bool,
     _open: OpenChannel,
     /// The app's `purpose` for the channel, shown on the peer's connections.
     _purpose: Option<libp2p_rtc::Tag>,
@@ -354,9 +369,10 @@ impl Session {
             Some(Value::String(hint)) => Some(hint.clone()),
             Some(_) => return Err(api_error("bad_request", "hint must be a string")),
         };
-        let raw = match request.get("framing").and_then(Value::as_str) {
-            None | Some("messages") => false,
-            Some("raw") => true,
+        let framing = match request.get("framing").and_then(Value::as_str) {
+            None | Some("messages") => Framing::Messages,
+            Some("live") => Framing::Live,
+            Some("raw") => Framing::Raw,
             Some(other) => return Err(api_error("bad_request", format!("unknown framing {other}"))),
         };
         if self.version >= 3 && self.authorized.is_none() && op != "hello" && op != "auth" {
@@ -372,7 +388,7 @@ impl Session {
                 if self.hello {
                     return Err(api_error("bad_request", "hello was already sent"));
                 }
-                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
                 if self.version == 1 {
                     self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
                     self.hello = true;
@@ -410,7 +426,7 @@ impl Session {
                 }
                 let mut tasks = Vec::new();
                 for (ident, node, policy) in self.nodes() {
-                    let accepted = accept(&node, ident, &protocol, purpose.clone(), raw, policy, ctl.clone());
+                    let accepted = accept(&node, ident, &protocol, purpose.clone(), framing, policy, ctl.clone());
                     match accepted {
                         Ok(task) => tasks.push(task),
                         Err(e) => {
@@ -446,7 +462,7 @@ impl Session {
                 }
                 let (ident, node, policy) = self.route(request, hint.as_deref())?;
                 tokio::spawn(async move {
-                    let opened = open(&node, peer, hint.as_deref(), &protocol, raw, policy).await;
+                    let opened = open(&node, peer, hint.as_deref(), &protocol, framing, policy).await;
                     let _ = ctl.send(Ctl::Opened { id, protocol, purpose, ident, opened });
                 });
             }
@@ -464,10 +480,18 @@ impl Session {
                         .ok_or_else(|| api_error("bad_request", "via must list multiaddrs ending in /p2p/<relay>"))?,
                     Some(_) => return Err(api_error("bad_request", "via must be an array")),
                 };
+                let mirrors = match request.get("mirrors") {
+                    None | Some(Value::Null) => 0,
+                    Some(n) => n
+                        .as_u64()
+                        .filter(|n| *n <= libp2p_rtc::replicate::MAX_MIRRORS as u64)
+                        .ok_or_else(|| api_error("bad_request", format!("mirrors must be 0 to {}", libp2p_rtc::replicate::MAX_MIRRORS)))?
+                        as usize,
+                };
                 let node = self.node_as(request)?;
                 let ident = Self::parse_as(request)?.unwrap_or(As::Regular);
                 tokio::spawn(async move {
-                    let opened = node.publish(PublishOptions { relays, candidates }).await.map(Opened::Publication).map_err(Into::into);
+                    let opened = node.publish(PublishOptions { relays, candidates, mirrors, ..PublishOptions::default() }).await.map(Opened::Publication).map_err(Into::into);
                     let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
             }
@@ -479,6 +503,14 @@ impl Session {
                     let opened = node.subscribe(&ticket).await.map(|s| Opened::Subscription(s, ticket.publisher)).map_err(Into::into);
                     let _ = ctl.send(Ctl::Opened { id, protocol: libp2p_rtc::replicate::PROTOCOL.into(), purpose: None, ident, opened });
                 });
+            }
+            "set_header" => {
+                let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
+                let header = data_encoding::BASE64.decode(str_field("header")?.as_bytes()).map_err(|_| api_error("bad_request", "header must be base64"))?;
+                let entry = self.channels.get(&ch).filter(|e| e.publication).ok_or_else(|| api_error("unknown_channel", format!("{ch} isn't a publication")))?;
+                // After the frames sent before it, like close.
+                entry.tx.try_send(WriteCmd::Header(header)).map_err(|_| api_error("no_credit", "channel queue is full"))?;
+                self.reply(id, json!({})).await;
             }
             "close" | "reset" => {
                 let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
@@ -549,7 +581,7 @@ impl Session {
         }
         self.hello = true;
         let mut ok = self.identities().await?;
-        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW });
+        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
         Ok(ok)
     }
 
@@ -840,7 +872,7 @@ impl Session {
         let ch = self.next_ch;
         self.next_ch = self.next_ch.wrapping_add(1).max(1);
         let (peer, framing) = match &opened {
-            Opened::Messages(channel) => (channel.peer(), "messages"),
+            Opened::Messages(channel, live) => (channel.peer(), if *live { "live" } else { "messages" }),
             Opened::Raw(stream) => (stream.peer(), "raw"),
             Opened::Publication(_) => (self.app.node.peer_id(), "messages"),
             Opened::Subscription(_, publisher) => (*publisher, "messages"),
@@ -862,14 +894,15 @@ impl Session {
             }
         }
         let subscription = matches!(opened, Opened::Subscription(..));
+        let publication = matches!(opened, Opened::Publication(..));
         // The window plus room for close and reset.
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
         let (reader, raw) = match opened {
-            Opened::Messages(channel) => {
+            Opened::Messages(channel, live) => {
                 let state = channel.state();
                 let (reader, writer) = channel.split();
-                tokio::spawn(write_messages(ch, writer, rx, ctl.clone()));
+                tokio::spawn(write_messages(ch, writer, live, rx, ctl.clone()));
                 (tokio::spawn(read_messages(ch, reader, state, out, ctl)).abort_handle(), None)
             }
             Opened::Raw(stream) => {
@@ -878,9 +911,9 @@ impl Session {
                 (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
             }
             Opened::Publication(publication) => {
-                let tickets = publication.tickets();
+                let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
                 tokio::spawn(write_publication(ch, publication, rx, ctl));
-                (tokio::spawn(announce_tickets(ch, tickets, out)).abort_handle(), None)
+                (tokio::spawn(announce_publication(ch, tickets, subscribers, out)).abort_handle(), None)
             }
             Opened::Subscription(subscription, _) => {
                 tokio::spawn(write_nothing(ch, rx, ctl.clone()));
@@ -891,7 +924,7 @@ impl Session {
         let _purpose = purpose.map(|p| tagger.tag(peer, p));
         // A subscription is receive-only: no credit, so sending on it is a protocol error.
         let credit = if subscription { 0 } else { WINDOW };
-        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, _open: OpenChannel::new(), _purpose });
+        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, publication, _open: OpenChannel::new(), _purpose });
         if credit > 0 {
             self.send_json(json!({ "ev": "credit", "ch": ch, "messages": credit })).await;
         }
@@ -910,12 +943,12 @@ impl Session {
 }
 
 /// Connects first if needed: hint, known addresses, then discovery.
-async fn open(node: &Node, peer: PeerId, hint: Option<&str>, protocol: &str, raw: bool, policy: TorPolicy) -> Result<Opened, ApiError> {
+async fn open(node: &Node, peer: PeerId, hint: Option<&str>, protocol: &str, framing: Framing, policy: TorPolicy) -> Result<Opened, ApiError> {
     node.connect_with(peer, hint, policy).await?;
-    Ok(if raw {
+    Ok(if framing == Framing::Raw {
         Opened::Raw(node.open_raw_with(peer, protocol, policy).await?)
     } else {
-        Opened::Messages(node.open_channel_with(peer, protocol, policy).await?)
+        Opened::Messages(node.open_channel_with(peer, protocol, policy).await?, framing == Framing::Live)
     })
 }
 
@@ -925,12 +958,13 @@ fn accept(
     ident: As,
     protocol: &str,
     purpose: Option<String>,
-    raw: bool,
+    framing: Framing,
     policy: TorPolicy,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) -> Result<AbortHandle, ApiError> {
     let protocol_name = protocol.to_owned();
-    let task = if raw {
+    let live = framing == Framing::Live;
+    let task = if framing == Framing::Raw {
         let mut incoming = node.accept_raw_with(protocol, policy)?;
         tokio::spawn(async move {
             while let Some(stream) = incoming.next().await {
@@ -943,7 +977,7 @@ fn accept(
         tokio::spawn(async move {
             while let Some(channel) = incoming.next().await {
                 let (protocol, purpose) = (protocol_name.clone(), purpose.clone());
-                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Messages(channel) });
+                let _ = ctl.send(Ctl::Incoming { protocol, purpose, ident, opened: Opened::Messages(channel, live) });
             }
         })
     };
@@ -978,18 +1012,20 @@ impl CreditBack {
     }
 }
 
-async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
+async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, live: bool, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::UnboundedSender<Ctl>) {
     let mut credit = CreditBack { ch, pending: 0, ctl };
     while let Some(cmd) = rx.recv().await {
         match cmd {
             WriteCmd::Data(message) => {
                 // Fails only once the channel is closed or gone; its `closed` event tells the client.
-                let _ = writer.send(&message).await;
+                // Live: never waits, so credit comes straight back.
+                let _ = if live { writer.send_latest(&message) } else { writer.send(&message).await };
                 credit.one(rx.is_empty());
             }
             WriteCmd::Close => {
                 let _ = writer.close().await;
             }
+            WriteCmd::Header(_) => {} // refused for anything but publications
             WriteCmd::Reset => break,
         }
     }
@@ -1007,12 +1043,18 @@ async fn read_messages(
     let mut eof = false;
     loop {
         tokio::select! {
-            message = reader.recv(), if !eof => match message {
-                Ok(Some(message)) => {
+            message = reader.recv_frame(), if !eof => match message {
+                Ok(Some(Frame::Data(message))) => {
                     if out.send(frame(ch, &message)).await.is_err() {
                         return;
                     }
                 }
+                Ok(Some(Frame::Gap(lost))) => {
+                    if out.send(event(json!({ "ev": "gap", "ch": ch, "lost": lost }))).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(Frame::Header(_))) => {} // only subscriptions have one
                 Ok(None) => {
                     eof = true;
                     let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1035,10 +1077,14 @@ async fn read_messages(
     }
     // Deliver what arrived before the channel ended.
     while !eof {
-        match reader.recv().await {
-            Ok(Some(message)) => {
+        match reader.recv_frame().await {
+            Ok(Some(Frame::Data(message))) => {
                 let _ = out.send(frame(ch, &message)).await;
             }
+            Ok(Some(Frame::Gap(lost))) => {
+                let _ = out.send(event(json!({ "ev": "gap", "ch": ch, "lost": lost }))).await;
+            }
+            Ok(Some(Frame::Header(_))) => {}
             Ok(None) => {
                 eof = true;
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1064,6 +1110,11 @@ async fn write_publication(ch: u32, mut publication: Publication, mut rx: mpsc::
                 }
                 credit.one(rx.is_empty());
             }
+            Some(WriteCmd::Header(header)) => {
+                if let Err(e) = publication.set_header(&header).await {
+                    break Some(e.into());
+                }
+            }
             Some(WriteCmd::Close | WriteCmd::Reset) | None => break None,
         }
     };
@@ -1071,12 +1122,39 @@ async fn write_publication(ch: u32, mut publication: Publication, mut rx: mpsc::
     let _ = ctl.send(Ctl::Gone { ch, error });
 }
 
-/// Tells the client when a publication moved to other relays: it shares the new ticket.
-async fn announce_tickets(ch: u32, mut tickets: tokio::sync::watch::Receiver<Ticket>, out: mpsc::Sender<Message>) {
-    while tickets.changed().await.is_ok() {
-        let ticket = tickets.borrow_and_update().encode();
-        if out.send(event(json!({ "ev": "ticket", "ch": ch, "ticket": ticket }))).await.is_err() {
-            return;
+/// Tells the client when a publication moved to other relays (it shares the new ticket), and
+/// who subscribes and leaves.
+async fn announce_publication(
+    ch: u32,
+    mut tickets: tokio::sync::watch::Receiver<Ticket>,
+    mut subscribers: tokio::sync::watch::Receiver<HashSet<PeerId>>,
+    out: mpsc::Sender<Message>,
+) {
+    let mut known = HashSet::new();
+    loop {
+        let events = tokio::select! {
+            changed = tickets.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                vec![json!({ "ev": "ticket", "ch": ch, "ticket": tickets.borrow_and_update().encode() })]
+            }
+            changed = subscribers.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let now = subscribers.borrow_and_update().clone();
+                let joined = now.difference(&known).map(|p| json!({ "ev": "subscribed", "ch": ch, "peer": p.to_string() }));
+                let left = known.difference(&now).map(|p| json!({ "ev": "unsubscribed", "ch": ch, "peer": p.to_string() }));
+                let events = joined.chain(left).collect();
+                known = now;
+                events
+            }
+        };
+        for e in events {
+            if out.send(event(e)).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -1088,12 +1166,19 @@ async fn write_nothing(ch: u32, mut rx: mpsc::Receiver<WriteCmd>, ctl: mpsc::Unb
     }
 }
 
-/// Frames to the client as binary messages, losses as `gap` events.
+/// Frames to the client as binary messages, losses as `gap` events, the header as a `header`
+/// event and the binary message after it.
 async fn read_subscription(ch: u32, mut subscription: Subscription, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
     let error = loop {
         let message = match subscription.next().await {
             Some(Ok(Frame::Data(data))) => frame(ch, &data),
             Some(Ok(Frame::Gap(lost))) => event(json!({ "ev": "gap", "ch": ch, "lost": lost })),
+            Some(Ok(Frame::Header(header))) => {
+                if out.send(event(json!({ "ev": "header", "ch": ch }))).await.is_err() {
+                    return;
+                }
+                frame(ch, &header)
+            }
             Some(Err(e)) => break Some(e.into()),
             None => {
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
@@ -1118,6 +1203,7 @@ async fn write_raw(ch: u32, mut write: futures::io::WriteHalf<RawStream>, mut rx
                 written
             }
             WriteCmd::Close => write.close().await,
+            WriteCmd::Header(_) => Ok(()), // refused for anything but publications
             WriteCmd::Reset => return, // dropping both halves resets the stream
         };
         match result {

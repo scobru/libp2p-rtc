@@ -2,6 +2,7 @@
 //! the same `RtcNode`/`RtcChannel` API apps use with rtc-node. Every async method returns a
 //! Promise built from cloned handles, since wasm-bindgen can't hold `&self` across an await.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use futures::lock::Mutex;
@@ -140,15 +141,21 @@ impl WasmNode {
     }
 
     /// Publishes a live stream through `relays` relays (1 if not given), picked by the node or
-    /// from `via` (addresses ending in `/p2p/<relay>`). Resolves to a `WasmPublication`.
-    pub fn publish(&self, relays: Option<usize>, via: Option<Vec<String>>) -> Promise {
+    /// from `via` (addresses ending in `/p2p/<relay>`), plus `mirrors` relays that copy it from
+    /// those. Resolves to a `WasmPublication`.
+    pub fn publish(&self, relays: Option<usize>, via: Option<Vec<String>>, mirrors: Option<usize>) -> Promise {
         let node = self.node.clone();
         future_to_promise(async move {
             let candidates = via.unwrap_or_default().iter().map(|a| a.parse::<Multiaddr>()).collect::<Result<_, _>>().map_err(js_err)?;
-            let options = PublishOptions { relays: relays.unwrap_or(1), candidates };
+            let options = PublishOptions { relays: relays.unwrap_or(1), candidates, mirrors: mirrors.unwrap_or(0), ..PublishOptions::default() };
             let publication = node.publish(options).await.map_err(js_err)?;
-            let tickets = publication.tickets();
-            Ok(WasmPublication { publication: Rc::new(Mutex::new(Some(publication))), tickets: Rc::new(Mutex::new(tickets)) }.into())
+            let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
+            Ok(WasmPublication {
+                publication: Rc::new(Mutex::new(Some(publication))),
+                tickets: Rc::new(Mutex::new(tickets)),
+                subscribers: Rc::new(Mutex::new(subscribers)),
+            }
+            .into())
         })
     }
 
@@ -186,6 +193,39 @@ impl WasmNode {
     pub fn graph(&self) -> Promise {
         let node = self.node.clone();
         future_to_promise(async move { Ok(node.graph().await.map_err(js_err)?.into()) })
+    }
+
+    /// Every relay the node knows, with how it has treated us: `[{ id, addrs, standing, score,
+    /// evidence, blocked, bootstrap }]` (standing: good, demoted, flagged or blocked).
+    pub fn relays(&self) -> Result<JsValue, JsValue> {
+        let relays: Vec<serde_json::Value> = self
+            .node
+            .relay_book()
+            .relays
+            .iter()
+            .map(|(id, r)| {
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "addrs": r.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "standing": r.standing(),
+                    "score": r.score.value(),
+                    "evidence": r.score.evidence(),
+                    "blocked": r.blocked,
+                    "bootstrap": r.bootstrap,
+                })
+            })
+            .collect();
+        js_sys::JSON::parse(&serde_json::to_string(&relays).map_err(js_err)?)
+    }
+
+    /// Blocks `relay` (never used, and disconnected now), or unblocks it.
+    #[wasm_bindgen(js_name = blockRelay)]
+    pub fn block_relay(&self, relay: String, blocked: bool) -> Promise {
+        let node = self.node.clone();
+        future_to_promise(async move {
+            node.block_relay(relay.parse().map_err(js_err)?, blocked).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     /// Known peers and relays, to pass back as `options.state` next time.
@@ -245,15 +285,31 @@ impl WasmChannel {
         self.protocol.clone()
     }
 
-    /// Resolves to the next message, or `undefined` once the peer closed its side.
+    /// Resolves to the next message, a number (messages the peer dropped before the next one,
+    /// see `sendLatest`), or `undefined` once the peer closed its side.
     pub fn recv(&self) -> Promise {
         let reader = self.reader.clone();
         future_to_promise(async move {
-            match reader.lock().await.recv().await.map_err(js_err)? {
-                Some(message) => Ok(Uint8Array::from(message.as_slice()).into()),
-                None => Ok(JsValue::UNDEFINED),
+            let mut reader = reader.lock().await;
+            loop {
+                match reader.recv_frame().await.map_err(js_err)? {
+                    Some(libp2p_rtc::Frame::Data(message)) => return Ok(Uint8Array::from(message.as_slice()).into()),
+                    Some(libp2p_rtc::Frame::Gap(lost)) => return Ok((lost as f64).into()),
+                    Some(libp2p_rtc::Frame::Header(_)) => {} // only subscriptions have one
+                    None => return Ok(JsValue::UNDEFINED),
+                }
             }
         })
+    }
+
+    /// Queues `message` without waiting; when the peer is behind, the oldest unsent messages are
+    /// dropped (live data). `false` if a `send` is waiting: don't mix the two on one channel.
+    #[wasm_bindgen(js_name = sendLatest)]
+    pub fn send_latest(&self, message: &[u8]) -> Result<bool, JsValue> {
+        let Some(mut writer) = self.writer.try_lock() else { return Ok(false) };
+        let writer = writer.as_mut().ok_or_else(|| js_err("channel is closed"))?;
+        writer.send_latest(message).map_err(js_err)?;
+        Ok(true)
     }
 
     /// Queues `message` now if the peer's window has room: `false` if it hasn't (or a `send` is
@@ -326,6 +382,7 @@ impl WasmChannel {
 pub struct WasmPublication {
     publication: Rc<Mutex<Option<Publication>>>,
     tickets: Rc<Mutex<tokio::sync::watch::Receiver<Ticket>>>,
+    subscribers: Rc<Mutex<tokio::sync::watch::Receiver<HashSet<PeerId>>>>,
 }
 
 #[wasm_bindgen]
@@ -350,12 +407,41 @@ impl WasmPublication {
         })
     }
 
+    /// Resolves to the subscribers' PeerIds (strings) once they change; to `undefined` once the
+    /// stream has ended.
+    #[wasm_bindgen(js_name = subscribersChanged)]
+    pub fn subscribers_changed(&self) -> Promise {
+        let subscribers = self.subscribers.clone();
+        future_to_promise(async move {
+            let mut subscribers = subscribers.lock().await;
+            match subscribers.changed().await {
+                Ok(()) => {
+                    let peers: js_sys::Array = subscribers.borrow_and_update().iter().map(|p| JsValue::from(p.to_string())).collect();
+                    Ok(peers.into())
+                }
+                Err(_) => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
     /// Resolves once `frame` (at most 65508 bytes) is on its way to every subscriber.
     pub fn send(&self, frame: Vec<u8>) -> Promise {
         let publication = self.publication.clone();
         future_to_promise(async move {
             let mut publication = publication.lock().await;
             publication.as_mut().ok_or_else(|| js_err("the stream has ended"))?.send(&frame).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Resolves once the header (at most 65508 bytes) is on its way to the relays, which send it
+    /// to each new subscriber first, and to current ones as it changes.
+    #[wasm_bindgen(js_name = setHeader)]
+    pub fn set_header(&self, header: Vec<u8>) -> Promise {
+        let publication = self.publication.clone();
+        future_to_promise(async move {
+            let mut publication = publication.lock().await;
+            publication.as_mut().ok_or_else(|| js_err("the stream has ended"))?.set_header(&header).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }
@@ -380,7 +466,8 @@ pub struct WasmSubscription {
 #[wasm_bindgen]
 impl WasmSubscription {
     /// Resolves to the next frame (a `Uint8Array`), the number of frames lost before the next one
-    /// (a `number`), or `undefined` once the publisher ended the stream. Rejects if it broke.
+    /// (a `number`), the header (`{ header: Uint8Array }`), or `undefined` once the publisher
+    /// ended the stream. Rejects if it broke.
     pub fn next(&self) -> Promise {
         let (subscription, stop) = (self.subscription.clone(), self.stop.clone());
         future_to_promise(async move {
@@ -396,6 +483,11 @@ impl WasmSubscription {
             match next {
                 Some(Ok(Frame::Data(data))) => Ok(Uint8Array::from(data.as_slice()).into()),
                 Some(Ok(Frame::Gap(lost))) => Ok((lost as f64).into()),
+                Some(Ok(Frame::Header(header))) => {
+                    let object = js_sys::Object::new();
+                    js_sys::Reflect::set(&object, &"header".into(), &Uint8Array::from(header.as_slice()))?;
+                    Ok(object.into())
+                }
                 Some(Err(e)) => Err(js_err(e)),
                 None => Ok(JsValue::UNDEFINED),
             }

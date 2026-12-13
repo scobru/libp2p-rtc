@@ -147,10 +147,11 @@ export class RtcNode extends EventTarget {
   }
 
   /** Publishes a live stream through a relay, which copies it to every subscriber. `relays`:
-   * how many carry it (default 1); `via`: relay addresses ending in `/p2p/<id>` to use. */
-  async publish({ relays, via }: { relays?: number; via?: string[] } = {}): Promise<RtcPublication> {
+   * how many we upload to (default 1); `via`: relay addresses ending in `/p2p/<id>` to use;
+   * `mirrors`: how many more relays copy it from those (up to 8), for more subscribers. */
+  async publish({ relays, via, mirrors }: { relays?: number; via?: string[]; mirrors?: number } = {}): Promise<RtcPublication> {
     try {
-      return new RtcPublication(await this.wasm.publish(relays, via), this.nextId++);
+      return new RtcPublication(await this.wasm.publish(relays, via, mirrors), this.nextId++);
     } catch (e) {
       throw rtcError(e, 'replicate_failed');
     }
@@ -174,6 +175,19 @@ export class RtcNode extends EventTarget {
    * bytes granted. Debts are paid by the node itself; this pays ahead. */
   buyCredit(relay: string, bytes: number): Promise<number> {
     return this.wasm.buyCredit(relay, bytes);
+  }
+
+  /** Every relay the node knows, with how it has treated us: `standing` is `good`, `demoted`
+   * (ranked last), `flagged` (not used until it recovers) or `blocked`. */
+  relays(): { id: string; addrs: string[]; standing: string; score: number; evidence: number; blocked: boolean; bootstrap: boolean }[] {
+    return this.wasm.relays();
+  }
+
+  /** Blocks a relay (never used, and disconnected now), or unblocks it; kept in storage. Call it
+   * when the user asks to, e.g. from a button. */
+  async blockRelay(relay: string, blocked = true): Promise<void> {
+    await this.wasm.blockRelay(relay, blocked);
+    this.save();
   }
 
   /** The connection graph as an SVG document, e.g. for `element.innerHTML`. */
@@ -225,8 +239,8 @@ export class RtcNode extends EventTarget {
 }
 
 /**
- * One channel. Events: `message` (detail: Uint8Array), `eof`, `stalled`, `resumed`, `credit`,
- * `closed` (detail: null or {code, message}).
+ * One channel. Events: `message` (detail: Uint8Array), `gap` (detail: messages the peer dropped,
+ * see `sendLatest`), `eof`, `stalled`, `resumed`, `credit`, `closed` (detail: null or {code, message}).
  */
 export class RtcChannel extends EventTarget {
   readonly peer: string;
@@ -260,6 +274,19 @@ export class RtcChannel extends EventTarget {
     }
   }
 
+  /**
+   * Sends now, never waiting: when the peer is behind, the oldest unsent messages are dropped and
+   * the peer gets a `gap` event (live audio, video). Don't mix with `send`/`write` on one channel.
+   */
+  sendLatest(data: Uint8Array | string): boolean {
+    if (this.closed) return false;
+    try {
+      return this.wasm.sendLatest(toBytes(data));
+    } catch {
+      return false;
+    }
+  }
+
   /** Sends in order once credit allows; resolves when the node has taken it. */
   write(data: Uint8Array | string): Promise<void> {
     if (this.closed) return Promise.reject(new Error(`channel ${this.id} is closed`));
@@ -285,9 +312,10 @@ export class RtcChannel extends EventTarget {
   private async read() {
     try {
       for (;;) {
-        const message: Uint8Array | undefined = await this.wasm.recv();
+        const message: Uint8Array | number | undefined = await this.wasm.recv();
         if (message === undefined) break;
-        this.dispatchEvent(new CustomEvent('message', { detail: message }));
+        if (typeof message === 'number') this.dispatchEvent(new CustomEvent('gap', { detail: message }));
+        else this.dispatchEvent(new CustomEvent('message', { detail: message }));
       }
       this.dispatchEvent(new Event('eof'));
     } catch {
@@ -313,11 +341,14 @@ export class RtcChannel extends EventTarget {
 
 /**
  * A live stream we publish. `ticket` is what subscribers need; it changes (event `ticket`,
- * detail: the new ticket) when the stream moves to other relays. Event `closed` (detail: null
- * or {code, message}) once it has ended.
+ * detail: the new ticket) when the stream moves to other relays. Events `subscribed` and
+ * `unsubscribed` (detail: the PeerId) say who listens; `subscribers` is the current set.
+ * Event `closed` (detail: null or {code, message}) once it has ended.
  */
 export class RtcPublication extends EventTarget {
   ticket: string;
+  /** Who subscribes, on any of the stream's relays (relays that predate this don't say). */
+  subscribers = new Set<string>();
   closed = false;
   private writes: Promise<unknown> = Promise.resolve();
 
@@ -328,6 +359,7 @@ export class RtcPublication extends EventTarget {
     super();
     this.ticket = wasm.ticket;
     this.watch();
+    this.watchSubscribers();
   }
 
   /** Sends one frame (at most 65508 bytes) to every subscriber, in order; resolves when the
@@ -335,6 +367,15 @@ export class RtcPublication extends EventTarget {
   write(data: Uint8Array | string): Promise<void> {
     if (this.closed) return Promise.reject(new Error(`stream ${this.id} has ended`));
     const sent = this.wasm.send(toBytes(data));
+    this.writes = sent.catch((e) => this.finish({ code: 'replicate_failed', message: String(e) }));
+    return sent;
+  }
+
+  /** Sets the header (at most 65508 bytes): relays send it to each new subscriber before any
+   * frame (codec setup, the latest keyframe), and current ones when it changes. */
+  setHeader(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return Promise.reject(new Error(`stream ${this.id} has ended`));
+    const sent = this.wasm.setHeader(toBytes(data));
     this.writes = sent.catch((e) => this.finish({ code: 'replicate_failed', message: String(e) }));
     return sent;
   }
@@ -357,6 +398,18 @@ export class RtcPublication extends EventTarget {
     }
   }
 
+  private async watchSubscribers() {
+    while (!this.closed) {
+      const peers: string[] | undefined = await this.wasm.subscribersChanged();
+      if (peers === undefined) return;
+      const now = new Set(peers);
+      const before = this.subscribers;
+      this.subscribers = now;
+      for (const peer of now) if (!before.has(peer)) this.dispatchEvent(new CustomEvent('subscribed', { detail: peer }));
+      for (const peer of before) if (!now.has(peer)) this.dispatchEvent(new CustomEvent('unsubscribed', { detail: peer }));
+    }
+  }
+
   private finish(error: ChannelError | null) {
     if (this.closed) return;
     this.closed = true;
@@ -366,7 +419,8 @@ export class RtcPublication extends EventTarget {
 
 /**
  * A live stream we listen to. Events: `message` (detail: Uint8Array), `gap` (detail: how many
- * frames were lost before the next one), `eof` (the publisher ended it), `closed` (detail: null
+ * frames were lost before the next one), `header` (detail: Uint8Array, the publisher's header,
+ * first and again after a relay change), `eof` (the publisher ended it), `closed` (detail: null
  * or {code, message}).
  */
 export class RtcSubscription extends EventTarget {
@@ -390,11 +444,12 @@ export class RtcSubscription extends EventTarget {
   private async read() {
     try {
       for (;;) {
-        const next: Uint8Array | number | undefined = await this.wasm.next();
+        const next: Uint8Array | number | { header: Uint8Array } | undefined = await this.wasm.next();
         if (this.closed) return;
         if (next === undefined) break;
         if (typeof next === 'number') this.dispatchEvent(new CustomEvent('gap', { detail: next }));
-        else this.dispatchEvent(new CustomEvent('message', { detail: next }));
+        else if (next instanceof Uint8Array) this.dispatchEvent(new CustomEvent('message', { detail: next }));
+        else this.dispatchEvent(new CustomEvent('header', { detail: next.header }));
       }
       this.dispatchEvent(new Event('eof'));
       this.finish(null);

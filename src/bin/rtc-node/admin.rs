@@ -9,6 +9,8 @@
 //!   PATCH /admin/config  JSON object of settings to change; `null` removes a key. Written to the
 //!                        config file, then the node restarts with it. Flags still win.
 //!   GET/DELETE /admin/grants…  apps allowed through protocol v3 (auth.rs)
+//!   POST/DELETE /admin/relays/{id}/block  block or unblock a relay (plans/trust.md)
+//!   PUT/DELETE /admin/trust/{id}  trust a peer to judge relays (`{"weight": 1..100}`), or stop
 //!
 //! With `--admin-token`, requests need `Authorization: Bearer <admin-token>`; without, they must
 //! come from loopback.
@@ -62,13 +64,45 @@ pub async fn show(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<So
     // Positive: the peer (mostly a relay) gave us more than we gave it.
     let balances: serde_json::Map<String, Value> =
         ledger.accounts.keys().map(|peer| (peer.to_string(), json!(ledger.balance(peer) as f64))).collect();
-    let bootstrap: Vec<String> = app.node.relay_book().relays.iter().filter(|(_, r)| r.bootstrap).map(|(id, _)| id.to_string()).collect();
+    let book = app.node.relay_book();
+    let bootstrap: Vec<String> = book.relays.iter().filter(|(_, r)| r.bootstrap).map(|(id, _)| id.to_string()).collect();
+    // Every relay we know, with how it has treated us (plans/trust.md, layer 1).
+    let relay_book: Vec<Value> = book
+        .relays
+        .iter()
+        .map(|(id, r)| {
+            json!({
+                "id": id.to_string(),
+                "addrs": r.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "bootstrap": r.bootstrap,
+                "blocked": r.blocked,
+                "standing": r.standing(),
+                "score": r.score.value(),
+                "evidence": r.score.evidence(),
+                "failures": r.failures,
+                "lastReachable": r.last_reachable,
+                // How full it says it is (plans/relay-selection.md, §3), and its operator family.
+                "load": r.load_now(),
+                "family": r.family.map(|f| f.to_string()),
+                // Flags against it from peers we trust (and contradictions), with their weight.
+                "flags": app.node.flags_against(id).iter().map(|(f, weight)| json!({
+                    "flagger": f.flagger.to_string(), "kind": f.kind, "weight": weight, "score": f.score, "issued": f.issued,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     Json(json!({
         "version": crate::report::version(),
         "configPath": app.config_path,
         "options": settings::options(),
         "balances": balances,
         "bootstrapRelays": bootstrap,
+        "relayBook": relay_book,
+        // The latest relay choices: candidates with their rank keys, picks and how they went.
+        "relayDecisions": book.decisions,
+        "trust": app.node.trust(),
+        // Peers the user might want to trust; the UI asks before trusting any.
+        "trustSuggestions": app.node.trust_suggestions(),
         "file": to_object(&file),
         "cli": to_object(&app.cli),
         "effective": to_object(&app.settings),
@@ -154,4 +188,64 @@ pub async fn probes(State(app): State<Arc<App>>, ConnectInfo(from): ConnectInfo<
     }
     let records: Vec<crate::lag::Record> = app.lag.records.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
     Json(json!({ "probes": records, "version": crate::lag::version() })).into_response()
+}
+
+/// `POST` blocks the relay, `DELETE` unblocks it; saved to `relays.json` at once.
+pub async fn block_relay(
+    State(app): State<Arc<App>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    let Ok(relay) = id.parse::<libp2p_rtc::PeerId>() else {
+        return error(StatusCode::BAD_REQUEST, "not a PeerId");
+    };
+    let blocked = method == axum::http::Method::POST;
+    if let Err(e) = app.node.block_relay(relay, blocked).await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, e);
+    }
+    if let Some(state_dir) = app.tor_dir.parent() {
+        crate::persist(&app.node, state_dir);
+    }
+    tracing::info!(%relay, blocked, "relay block changed through the admin API");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `PUT {"weight": 0..100}` trusts the peer to judge relays (0 distrusts it), `DELETE` forgets it; saved to `trust.json`
+/// at once. Only here and in the file: apps can't change whom the node trusts.
+pub async fn set_trust(
+    State(app): State<Arc<App>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(denied) = authorize(&app, from, &headers) {
+        return denied;
+    }
+    let Ok(peer) = id.parse::<libp2p_rtc::PeerId>() else {
+        return error(StatusCode::BAD_REQUEST, "not a PeerId");
+    };
+    if peer == app.node.peer_id() {
+        return error(StatusCode::BAD_REQUEST, "a node doesn't trust itself");
+    }
+    let weight = if method == axum::http::Method::PUT {
+        match body.as_ref().and_then(|b| b.get("weight")).and_then(Value::as_u64) {
+            Some(w @ 0..=100) => Some(w as u8),
+            _ => return error(StatusCode::BAD_REQUEST, "weight must be 0 to 100"),
+        }
+    } else {
+        None
+    };
+    app.node.set_trust(peer, weight);
+    if let Some(state_dir) = app.tor_dir.parent() {
+        crate::persist(&app.node, state_dir);
+    }
+    tracing::info!(%peer, ?weight, "trust changed through the admin API");
+    StatusCode::NO_CONTENT.into_response()
 }

@@ -371,6 +371,79 @@ async fn channels_resume_after_the_connection_breaks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unread_bytes_are_bounded_as_well_as_messages() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let (_, mut a_write) = a_ch.split();
+
+    // B doesn't read: 1 MiB messages fill WINDOW_BYTES long before WINDOW messages.
+    let mib = vec![1u8; 1024 * 1024];
+    let mut sent = 0;
+    while a_write.try_send(&mib).unwrap() {
+        sent += 1;
+    }
+    assert_eq!(sent, libp2p_rtc::WINDOW_BYTES / mib.len());
+    // Reading half of it acknowledges it, and makes room again.
+    for _ in 0..sent / 2 {
+        timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap();
+    }
+    timeout(T, a_write.send(&mib)).await.expect("room again").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_learn_that_a_node_shuts_down_or_restarts() {
+    use libp2p_rtc::{CloseReason, Error};
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    for restarting in [true, false] {
+        let (a, _a_events) = Node::start(config()).await.unwrap();
+        a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+        let _a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+        let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+        if restarting {
+            a.say_goodbye(true).await;
+        }
+        a.shutdown().await;
+        // At once, not after the resume timeout.
+        let got = timeout(Duration::from_secs(5), b_ch.recv()).await.expect("told at once");
+        assert!(matches!(got, Err(Error::Channel(CloseReason::PeerShutdown { restarting: r })) if r == restarting), "{got:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_latest_drops_the_oldest_when_the_peer_is_behind() {
+    use libp2p_rtc::Frame;
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+
+    // B doesn't read while A sends 100: never waits, and what doesn't fit is dropped oldest first.
+    for i in 0u32..100 {
+        a_ch.send_latest(&i.to_be_bytes()).unwrap();
+    }
+    a_ch.close().await.unwrap();
+    let (mut got, mut lost) = (Vec::new(), 0);
+    while let Some(frame) = timeout(T, b_ch.recv_frame()).await.unwrap().unwrap() {
+        match frame {
+            Frame::Data(m) => got.push(u32::from_be_bytes(m.try_into().unwrap())),
+            Frame::Gap(n) => lost += n,
+            Frame::Header(_) => unreachable!("channels have no header"),
+        }
+    }
+    assert!(lost > 0, "nothing dropped: {got:?}");
+    assert_eq!(got.len() as u64 + lost, 100, "every message arrives or is counted lost");
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "in order: {got:?}");
+    assert_eq!(got.last(), Some(&99), "the newest always gets through");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reset_reaches_the_peer() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
     let (b, _b_events) = Node::start(config()).await.unwrap();

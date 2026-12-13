@@ -4,7 +4,8 @@
 //!   rtc-node [--state-dir DIR] [--ws-listen 127.0.0.1:7700] [--is-relay --port 4001 --external-ip IP] …
 //!
 //! Every option is also a key in `<state-dir>/config.json`; flags override the file. `rtc-node
-//! --help` lists them. The state dir holds `identity.key`, `ledger.json`, `relays.json`,
+//! --help` lists them. The state dir holds `identity.key`, `family.key` (optional: a relay
+//! operator's family), `ledger.json`, `relays.json`, `trust.json`,
 //! `peers.json` (peers we were connected to), and for nodes with public addresses `addrs`: their
 //! dialable addresses, one per line.
 
@@ -190,7 +191,7 @@ async fn run(cli: Settings) -> Result<(), Fail> {
         if auto_update.is_none() && effective.auto_update.unwrap_or(true) {
             auto_update = Some(spawn_auto_update(exe.clone(), updated_tx.clone(), terminate_tx.clone()));
         }
-        serve(cli.clone(), effective, config_path, terminate.clone(), &mut tor).await?;
+        serve(cli.clone(), effective, config_path, terminate.clone(), updated.clone(), &mut tor).await?;
         if *updated.borrow_and_update() {
             tracing::info!("restarting the new binary");
             return Err(update::restart(&exe));
@@ -256,11 +257,18 @@ async fn serve(
     effective: Settings,
     config_path: PathBuf,
     mut terminate: watch::Receiver<bool>,
+    updated: watch::Receiver<bool>,
     tor: &mut TorCache,
 ) -> Result<(), Fail> {
     let state_dir = effective.state_dir.clone().unwrap_or_else(|| settings::state_dir(&cli));
     std::fs::create_dir_all(&state_dir)?;
-    let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"))?)?;
+    let mut config = effective.node_config(load_or_create_keypair(&state_dir.join("identity.key"), "identity")?)?;
+    let family = effective.relay_family_key.clone().or_else(|| Some(state_dir.join("family.key")).filter(|p| p.exists()));
+    if let Some(path) = family {
+        let family = load_or_create_keypair(&path, "relay family key")?;
+        tracing::info!(family = %family.public().to_peer_id(), "relays in a family");
+        config.relay_family = Some(family);
+    }
     let key = (config.onion.state_dir.clone(), config.onion.config_file.clone());
     let running = match tor.take() {
         Some((started_with, running)) if started_with == key => running,
@@ -271,6 +279,7 @@ async fn serve(
     *tor = Some((key, running.clone()));
     config.ledger = load_json(&state_dir.join("ledger.json"))?;
     config.peers = load_json(&state_dir.join("peers.json"))?;
+    config.trust = load_json(&state_dir.join("trust.json"))?;
     if let Some(auto_relay) = &mut config.auto_relay {
         auto_relay.book = load_json(&state_dir.join("relays.json"))?;
     }
@@ -379,15 +388,22 @@ async fn serve(
         .route("/admin/graph.svg", get(admin::graph_svg))
         .route("/admin/probes", get(admin::probes))
         .route("/admin/config", patch(admin::change))
+        .route("/admin/relays/{id}/block", axum::routing::post(admin::block_relay).delete(admin::block_relay))
+        .route("/admin/trust/{id}", axum::routing::put(admin::set_trust).delete(admin::set_trust))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(effective.ws_listen()).await.map_err(|e| format!("{}: {e}", effective.ws_listen()))?;
     tracing::info!(addr = %listener.local_addr()?, "WebSocket and admin API listening");
-    let stopping = async move {
-        tokio::select! {
-            _ = terminate.wait_for(|t| *t) => {}
-            _ = restart_rx.recv() => {}
+    let stopping = {
+        let node = node.clone();
+        async move {
+            let restarting = tokio::select! {
+                _ = terminate.wait_for(|t| *t) => *updated.borrow(),
+                _ = restart_rx.recv() => true,
+            };
+            // Before the sessions go, which resets their channels: peers learn whether we'll be back.
+            node.say_goodbye(restarting).await;
+            let _ = stop_tx.send(true);
         }
-        let _ = stop_tx.send(true);
     };
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(stopping)
@@ -422,15 +438,19 @@ fn persist(node: &Node, state_dir: &Path) {
     if !peers.peers.is_empty() {
         save(&state_dir.join("peers.json"), serde_json::to_vec_pretty(&peers));
     }
+    let trust = node.trust().trusted;
+    if !trust.is_empty() || state_dir.join("trust.json").exists() {
+        save(&state_dir.join("trust.json"), serde_json::to_vec_pretty(&trust));
+    }
 }
 
-fn load_or_create_keypair(path: &Path) -> Result<Keypair, Fail> {
+fn load_or_create_keypair(path: &Path, what: &str) -> Result<Keypair, Fail> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Keypair::from_protobuf_encoding(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let keypair = Keypair::generate_ed25519();
             settings::write_atomically(path, &keypair.to_protobuf_encoding()?)?;
-            tracing::info!(path = %path.display(), "created a new identity");
+            tracing::info!(path = %path.display(), "created a new {what}");
             Ok(keypair)
         }
         Err(e) => Err(format!("reading {}: {e}", path.display()).into()),

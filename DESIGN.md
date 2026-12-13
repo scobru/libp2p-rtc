@@ -76,17 +76,30 @@ plain async methods. Channels bypass the task: `libp2p-stream` hands out streams
 Every node subscribes to the gossipsub topic `/libp2p-rtc/relays/1` and forwards what it hears,
 so announcements spread across whatever connections exist. A relay with a confirmed external
 address publishes every 60 s, and also when a peer subscribes (at most every 10 s, since each
-announcement floods the whole network). An announcement is a `SignedEnvelope` signed by the relay's
-key: its dialable addresses and its `RelayLimits` (circuit size/duration/count, reservations,
-credit terms). The signature is what counts, whoever forwarded the message; the
+announcement floods the whole network), and when its load changes. An announcement is a
+`SignedEnvelope` signed by the relay's key: its dialable addresses, its `RelayLimits` (circuit
+size/duration/count, reservations, credit terms), how full it is (`Load`: past 80% or 90% of any
+limit, after I2P's congestion caps) and, optionally, its operator's family (a key the operator's
+relays share, signing each relay's id, after I2P's router families). The signature is what counts, whoever forwarded the message; the
 signed timestamp expires after 5 min, so replaying an old one can't keep a dead relay listed.
 Apps get `Event::RelayAnnounced` when a relay is new or changes, and `Status::relays`; picking one
 to `reserve` on is up to them, unless they set `Config::auto_relay`. Then the node keeps a
 `RelayBook`, seeded with `BOOTSTRAP_RELAYS` and filled from announcements, which apps persist like
 the ledger. With it, the node stays connected to 3 relays. While no public IPv4 or IPv6 address is
-confirmed, it reserves on the best ones: not failing, then most credit left, then lowest RTT.
-Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
-even while still announced (bootstrap relays excepted). Whenever it owes a connected relay
+confirmed, it reserves on the best ones: not failing, then least loaded (nearly full relays get
+no new reservations), then most credit left, then lowest RTT; and apart from each other: relays
+sharing an IPv4 /16, an IPv6 /32, a DNS name or a family with one it holds come last. The book
+takes at most 4 relays per such group from announcements, so one first contact can't fill it
+with its own (plans/relay-selection.md).
+Knowing too few relays to hold its reservations, it asks connected peers for the announcements
+they've heard (`/libp2p-rtc/relay-exchange/1`, checked like those on the topic) instead of
+waiting for the next round, and retries failing relays within 5 min.
+The node keeps its latest 50 relay choices (candidates with their rank keys, picks, how long
+reservations held, and the bytes and bytes/s each relay carried for us since) for the admin API, to judge the ranking before changing it, as
+freenet-core records its routing decisions. Failed relays back off exponentially (30 s to 1 h) and are forgotten after failing for a day,
+even while still announced (bootstrap relays excepted). Without a connection to a public address (LAN peers
+don't count) the node counts itself offline and drops nobody; back online after more than a minute, it retries every relay at
+once and leaves the gap out of the clocks. Whenever it owes a connected relay
 (the relay carried more for it than it paid), it pays the whole debt off with one proof-of-work challenge (a relay lets one challenge
 exceed its per-challenge limit by as much as the payer owes), and also
 pays when a relay refuses it. A challenge's hash covers the relay that issued it and the payer,
@@ -105,13 +118,13 @@ peers (6, relays included). Every 30 s, and whenever it hears of a new peer, it 
 candidates: peers on its LAN (mDNS) first, then peers with a public address, then peers behind
 relays (hole punching makes those direct). Candidates come from flooded and DHT records, relay
 announcements, the DHT routing table, the `PeerBook` and peer exchange: a node asks each peer it
-connects to for 16 peers from that peer's book, so a newcomer knows many peers after its first
-connection. Peers it can't dial, or only reaches
+connects to for 16 peers from that peer's book, as their own signed records (`/pex/2`), so a newcomer knows many peers after its first
+connection. It takes at most 2 per subnet from an answer, and dials subnets its mesh lacks first. Peers it can't dial, or only reaches
 through a relay, wait 30 min. Gossipsub keeps mesh connections open and prunes beyond 12, so
 the mesh carries records and announcements peer to peer. Relayed-only mesh links stay up until
 the relay's circuit limit ends them.
 
-The `PeerBook` remembers the last 64 peers that answered identify, with their best 8 addresses.
+The `PeerBook` remembers the last 64 peers that answered identify, at most 2 per subnet, with their best 8 addresses.
 Apps persist it (`Node::peer_book`, `Config::peers`; rtc-node: `peers.json`), so a restarted
 node rejoins through any of them when the bootstrap relays are down.
 
@@ -136,10 +149,13 @@ so browsers dial them directly rather than all crowding onto one relay.
   (`open_channel(peer, protocol)`, `open_raw`). Each channel is one libp2p stream, so libp2p
   negotiates the protocol, and a peer that doesn't speak it fails the open with
   `UnsupportedProtocol`.
-- **Message channels** are reliable and ordered, with messages up to 16 MiB. They resume after
+- **Message channels** are reliable and ordered, with messages up to 16 MiB. For live data a
+  sender can use `send_latest` (rtc-node: `framing: "live"`): it never waits, and while the
+  peer is behind the oldest unsent messages are dropped, the peer learning how many (a SKIP
+  frame, `Frame::Gap`). They resume after
   the connection breaks: the old stream is replaced by a new one, which may be on a different
   connection. That covers the relayed connection closing after hole punching. A driver task per
-  channel keeps unacknowledged frames, and ACKs mean "read by the app", so the 16-message window
+  channel keeps unacknowledged frames, and ACKs mean "read by the app", so the window (16 messages, 4 MiB)
   bounds memory on both sides. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
   protocols. They don't resume.
@@ -157,7 +173,9 @@ version 3 asks the node's user before an app may use it, and keeps per-origin gr
 admin API and web UI on the same port. Spec: [PROTOCOL.md](PROTOCOL.md).
 
 Release builds update themselves from the rolling `nightly` release: hourly, by SHA-256 against
-the release's `SHA256SUMS`, restarting in place once no channel is open. The replaced binary is
+the release's `SHA256SUMS`, restarting in place once no channel is open. Stopping or restarting, a node first tells every
+channel's peer (GOAWAY), so the peer ends the channel at once instead of waiting a minute to
+resume it. The replaced binary is
 kept for a 10-minute trial; if the new one crashes, or is killed and started again, in that time,
 the old one is put back and that release skipped (`src/bin/rtc-node/update.rs`). Docker images
 come as `nightly` (self-updating) and `immutable`/`<commit>` (pinned).
@@ -189,7 +207,8 @@ not payment:
   vouching for each other.
 - **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
   (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
-  the payer's peer ids, so work can't be passed on. See *Relay discovery* for when nodes pay.
+  the payer's peer ids, so work can't be passed on. A payer solves at most 2^31 hashes (about
+  2 CPU-minutes) per relay per hour, so a greedy relay can't keep it busy. See *Relay discovery* for when nodes pay.
 - **Cross-peer credit (later, only if needed).** If "I relayed for A, so B should relay for me"
   turns out to matter, gossip receipts and compute a peer's credit as the max-flow from us to
   them over receipt edges (BarterCast-style). Sybils can't mint credit beyond what honest peers
@@ -198,6 +217,23 @@ not payment:
   unverifiable where receipts are proof; free identities and colluding "power nodes" capture
   the global score; and it needs a DHT of score managers we don't have.
 - **Relay choice:** relays where we have credit first, then lowest RTT.
+- **Relay trust (`plans/trust.md`).** Built: nodes score relays from their own measurements
+  (reservations refused, replicate streams cut, proof-of-work not credited), demote bad ones
+  and stop using very bad ones until the evidence fades; users block relays by hand (admin UI,
+  `Node::block_relay`, the web SDK's `blockRelay`). Nodes also test their reservations, after
+  I2P's tunnel tests: a directly connected peer dials them through the relay and sends a nonce,
+  and two such helpers must agree before a failure counts (`src/relaytest.rs`); publishers with
+  two or more relays listen to their own stream through each and blame a relay that drops frames
+  another delivers. Built too: the user (never an app) trusts
+  peers to judge relays: signed trust edges, counted up to 2 hops, shown only to peers that
+  prove they trust the node (`src/wot.rs`, the admin UI's web-of-trust graph). The node only
+  suggests whom to trust (peers trusted peers trust, peers apps talk to); the user confirms. And signed flags
+  about bad relays on a topic, each node counting only those from peers it trusts (a relay signing
+  contradicting announcements is flagged for everyone). In the design: The user,
+  never an app, can trust peers to judge relays: signed trust edges, counted up to 2 hops. Signed
+  flags about bad relays spread on a topic, and each node counts only those from peers it trusts,
+  so Sybils move nothing for anyone who doesn't trust them, and there's no global score to
+  capture (unlike the rejected ratings below).
 
 ### Audio (phase 3)
 
@@ -213,8 +249,12 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
   under a key only the stream's ticket carries. A subscriber that can't keep up loses its oldest
   frames, so nobody waits for it. Relays charge publisher and subscribers from the same credit,
   serve it by default, and cap all queues at 64 MiB in total. A stream moves to another relay
-  when its relay goes away. Spore's radio uses it, falling back to direct channels. Wire format:
-  PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
+  when its relay goes away, and relays tell the publisher who subscribes. A publisher can leave a
+  header (codec setup, a keyframe) that relays send each new subscriber first, and ask relays
+  to mirror the stream from the one it uploads to, so it reaches more than 64 listeners while
+  it uploads once (`/replicate/2`). Subscribers start on a random relay of the ticket's.
+  Spore's radio uses
+  it, falling back to direct channels. Wire format: PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
 
 ### Tor (phase 6, built, always on)
 
@@ -279,6 +319,8 @@ Browsers (wasm) have no Tor.
    anonymously, over Tor, to the lag collector (`collector/`), which shows network-wide figures:
    RTT and connect time by path, hole punching, relay health. Design and privacy:
    `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
+8. **Relay trust (built).** Local relay scores and manual blocks, user-set trust edges, and
+   flags shared and counted by trust: `plans/trust.md`.
 
 ## Risks and open questions
 

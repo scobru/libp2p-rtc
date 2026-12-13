@@ -94,7 +94,16 @@ impl Node {
     /// [`Node::open_raw`] on a connection `policy` allows (see [`Node::connect_with`]).
     pub async fn open_raw_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<RawStream> {
         let stream = self.open_stream(peer, parse_protocol(protocol)?, policy).await?;
-        Ok(RawStream { peer, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
+        Ok(RawStream { peer, connection: None, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
+    }
+
+    /// A raw stream on `protocol` on one particular connection to `peer`.
+    pub(crate) async fn open_raw_on(&self, peer: PeerId, connection: libp2p::swarm::ConnectionId, protocol: &str) -> Result<RawStream> {
+        let stream = self.streams.clone().open_stream_on(connection, parse_protocol(protocol)?).await.map_err(|e| match e {
+            libp2p_stream::OpenStreamError::UnsupportedProtocol(p) => Error::UnsupportedProtocol(p.to_string()),
+            e => Error::OpenChannel(e.to_string()),
+        })?;
+        Ok(RawStream { peer, connection: Some(connection), stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
     }
 
     /// With [`TorPolicy::Auto`], on any connection (dialling if there's none); otherwise on an
@@ -136,7 +145,7 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
             // Raw streams of an app that dropped its handle are dropped (reset).
             Some((Sink::Raw(tx), _)) => {
                 let _tag = node.tag(peer, protocol.to_string());
-                let _ = tx.try_send(RawStream { peer, stream, meter: node.meter.clone(), _tag });
+                let _ = tx.try_send(RawStream { peer, connection: Some(connection), stream, meter: node.meter.clone(), _tag });
             }
             // Message channels may be resumes of open ones even after unregistering.
             Some((Sink::Messages(tx), policy)) => {
@@ -175,6 +184,8 @@ impl IncomingStreams {
 /// A raw libp2p stream, counted in [`crate::Status::traffic`] and relay receipts.
 pub struct RawStream {
     peer: PeerId,
+    /// The connection it runs on, where known.
+    pub(crate) connection: Option<libp2p::swarm::ConnectionId>,
     stream: Stream,
     meter: Shared<Meter>,
     _tag: Tag,
@@ -190,7 +201,7 @@ impl AsyncRead for RawStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.stream).poll_read(cx, buf);
         if let Poll::Ready(Ok(n)) = poll {
-            lock(&self.meter).record_received(self.peer, n);
+            lock(&self.meter).record_received(self.peer, self.connection, n);
         }
         poll
     }
@@ -200,7 +211,7 @@ impl AsyncWrite for RawStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let poll = Pin::new(&mut self.stream).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = poll {
-            lock(&self.meter).record(self.peer, n);
+            lock(&self.meter).record(self.peer, self.connection, n);
         }
         poll
     }
@@ -217,6 +228,14 @@ impl AsyncWrite for RawStream {
 
 /// Messages a channel's sender may have in flight before the peer's app has read them.
 pub const WINDOW: usize = 16;
+/// Bytes of unacknowledged messages a channel sends ahead, alongside [`WINDOW`]. A larger message
+/// still goes, alone.
+pub const WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a message takes of [`WINDOW_BYTES`].
+fn byte_permits(len: usize) -> u32 {
+    len.min(WINDOW_BYTES) as u32
+}
 /// How long a channel waits to be resumed after its stream broke.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the other side has to answer HELLO.
@@ -225,6 +244,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(1);
 /// How long a finished channel waits for the peer to close its side too.
 const LINGER: Duration = Duration::from_secs(5);
+/// How long a channel waits for the peer to take its GOAWAY before the node shuts down.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// Where a channel is: carrying messages, waiting to be resumed, or finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +269,9 @@ pub enum CloseReason {
     /// Sending after `close`, or on a channel that ended cleanly.
     #[error("the channel is closed")]
     Closed,
+    /// The peer's node is shutting down, or restarting (it'll be back, without this channel).
+    #[error("the peer is {}", if *restarting { "restarting" } else { "shutting down" })]
+    PeerShutdown { restarting: bool },
 }
 
 /// One frame of the `messages` wire format: `u8 type | u32 BE length | body`.
@@ -258,6 +282,10 @@ enum Frame {
     Ack(u64),
     Fin,
     Reset,
+    /// The sender dropped this many messages here ([`ChannelWriter::send_latest`]).
+    Skip(u64),
+    /// The sender's node is shutting down (or restarting): the channel ends.
+    GoAway { restarting: bool },
 }
 
 impl Frame {
@@ -268,6 +296,8 @@ impl Frame {
             Frame::Ack(upto) => (2, upto.to_be_bytes().to_vec()),
             Frame::Fin => (3, Vec::new()),
             Frame::Reset => (4, Vec::new()),
+            Frame::Skip(n) => (5, n.to_be_bytes().to_vec()),
+            Frame::GoAway { restarting } => (6, vec![u8::from(*restarting)]),
         };
         let mut bytes = Vec::with_capacity(5 + body.len());
         bytes.push(kind);
@@ -285,6 +315,8 @@ impl Frame {
             (2, 8) => Frame::Ack(u64_at(&body)),
             (3, 0) => Frame::Fin,
             (4, 0) => Frame::Reset,
+            (5, 8) => Frame::Skip(u64_at(&body)),
+            (6, 1) if body[0] <= 1 => Frame::GoAway { restarting: body[0] == 1 },
             _ => return Err(bad("malformed channel frame")),
         })
     }
@@ -295,7 +327,7 @@ async fn write_frame(write: &mut (impl AsyncWrite + Unpin), frame: &Frame, peer:
     let bytes = frame.encode();
     write.write_all(&bytes).await?;
     write.flush().await?;
-    lock(meter).record(peer, bytes.len());
+    lock(meter).record(peer, None, bytes.len());
     Ok(())
 }
 
@@ -313,7 +345,7 @@ async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &S
     }
     let mut body = vec![0u8; len];
     read.read_exact(&mut body).await?;
-    lock(meter).record_received(peer, 5 + len);
+    lock(meter).record_received(peer, None, 5 + len);
     Frame::decode(header[0], body).map(Some)
 }
 
@@ -347,6 +379,8 @@ pub(crate) struct Resumable {
     /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
     /// ourselves (e.g. the relayed one after hole punching), so channels probe theirs.
     pub(crate) closed: broadcast::Sender<PeerId>,
+    /// Set when the node shuts down: `Some(restarting)`. Channels tell their peers and end.
+    pub(crate) going_away: watch::Sender<Option<bool>>,
 }
 
 impl Resumable {
@@ -358,11 +392,23 @@ impl Resumable {
 
 impl Default for Resumable {
     fn default() -> Self {
-        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0 }
+        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
     }
 }
 
 impl Node {
+    /// Ends every channel, telling its peer we're shutting down or `restarting` (see
+    /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to two seconds for the peers
+    /// to take it. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
+    /// before tearing down what holds the channels.
+    pub async fn say_goodbye(&self, restarting: bool) {
+        lock(&self.resumable).going_away.send_replace(Some(restarting));
+        let deadline = crate::rt::Instant::now() + GOODBYE * 2;
+        while !lock(&self.resumable).channels.is_empty() && crate::rt::Instant::now() < deadline {
+            crate::rt::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Opens a reliable, ordered message channel on `protocol` to a connected peer. It survives
     /// the connection breaking, e.g. when hole punching replaces a relayed connection (see
     /// [`ChannelState::Stalled`]).
@@ -461,9 +507,26 @@ async fn refuse(mut stream: Stream, peer: PeerId, meter: &Shared<Meter>) {
     let _ = stream.close().await;
 }
 
+/// What [`ChannelWriter::send_latest`] queued and the driver hasn't sent yet.
+#[derive(Default)]
+struct Latest {
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Dropped since the last SKIP.
+    dropped: u64,
+}
+
+#[derive(Default)]
+struct LatestQueue {
+    state: Shared<Latest>,
+    notify: Notify,
+}
+
 /// The app's side of a channel; the driver task does the rest.
 struct Consumed {
     count: AtomicU64,
+    /// Bytes of the DATA counted in `count`.
+    bytes: AtomicU64,
     notify: Notify,
 }
 
@@ -475,6 +538,7 @@ enum Outbound {
 
 enum Inbound {
     Data(Vec<u8>),
+    Gap(u64),
     Fin,
 }
 
@@ -499,9 +563,19 @@ impl Channel {
         self.writer.send(message).await
     }
 
+    /// Like [`ChannelWriter::send_latest`].
+    pub fn send_latest(&mut self, message: &[u8]) -> Result<()> {
+        self.writer.send_latest(message)
+    }
+
     /// Next message, or `None` once the peer closed its side.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
         self.reader.recv().await
+    }
+
+    /// Like [`ChannelReader::recv_frame`].
+    pub async fn recv_frame(&mut self) -> Result<Option<crate::Frame>> {
+        self.reader.recv_frame().await
     }
 
     /// Closes our side after the messages already queued; we can still receive.
@@ -534,18 +608,35 @@ pub struct ChannelReader {
 }
 
 impl ChannelReader {
-    /// Next message, or `None` once the peer closed its side.
+    /// Next message, or `None` once the peer closed its side. Skips over messages the peer
+    /// dropped (see [`ChannelReader::recv_frame`]).
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            match self.recv_frame().await? {
+                Some(crate::Frame::Data(message)) => return Ok(Some(message)),
+                Some(crate::Frame::Gap(_) | crate::Frame::Header(_)) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Next message, or how many the peer dropped before it ([`ChannelWriter::send_latest`]), or
+    /// `None` once the peer closed its side.
+    pub async fn recv_frame(&mut self) -> Result<Option<crate::Frame>> {
         if self.finished {
             return Ok(None);
         }
         let item = self.inbound.recv().await;
-        if item.is_some() {
+        if let Some(item) = &item {
+            if let Inbound::Data(message) = item {
+                self.consumed.bytes.fetch_add(message.len() as u64, Ordering::Relaxed);
+            }
             self.consumed.count.fetch_add(1, Ordering::Relaxed);
             self.consumed.notify.notify_one();
         }
         match item {
-            Some(Inbound::Data(message)) => Ok(Some(message)),
+            Some(Inbound::Data(message)) => Ok(Some(crate::Frame::Data(message))),
+            Some(Inbound::Gap(lost)) => Ok(Some(crate::Frame::Gap(lost))),
             Some(Inbound::Fin) => {
                 self.finished = true;
                 Ok(None)
@@ -568,12 +659,16 @@ pub struct ChannelWriter {
     protocol: StreamProtocol,
     outbound: mpsc::UnboundedSender<Outbound>,
     credit: Arc<Semaphore>,
+    /// Of [`WINDOW_BYTES`].
+    bytes: Arc<Semaphore>,
+    latest: Arc<LatestQueue>,
     state: watch::Receiver<ChannelState>,
     closed: bool,
 }
 
 impl ChannelWriter {
-    /// Queues one message; waits while [`WINDOW`] messages are unread by the peer's app.
+    /// Queues one message; waits while [`WINDOW`] messages or [`WINDOW_BYTES`] are unread by the
+    /// peer's app.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
         if message.len() > MAX_MESSAGE {
             return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
@@ -582,7 +677,10 @@ impl ChannelWriter {
             return Err(Error::Channel(CloseReason::Closed));
         }
         let permit = self.credit.acquire().await.map_err(|_| self.ended())?;
-        permit.forget(); // returned by the driver when the peer acknowledges the message
+        let bytes = self.bytes.acquire_many(byte_permits(message.len())).await.map_err(|_| self.ended())?;
+        // Returned by the driver when the peer acknowledges the message.
+        permit.forget();
+        bytes.forget();
         self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())
     }
 
@@ -595,13 +693,42 @@ impl ChannelWriter {
         if self.closed {
             return Err(Error::Channel(CloseReason::Closed));
         }
-        match self.credit.try_acquire() {
-            Ok(permit) => permit.forget(),
-            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(false),
-            Err(tokio::sync::TryAcquireError::Closed) => return Err(self.ended()),
+        use tokio::sync::TryAcquireError::Closed;
+        match (self.credit.try_acquire(), self.bytes.try_acquire_many(byte_permits(message.len()))) {
+            (Ok(permit), Ok(bytes)) => {
+                permit.forget();
+                bytes.forget();
+            }
+            (Err(Closed), _) | (_, Err(Closed)) => return Err(self.ended()),
+            _ => return Ok(false),
         }
         self.outbound.send(Outbound::Data(message.to_vec())).map_err(|_| self.ended())?;
         Ok(true)
+    }
+
+    /// Queues one message without ever waiting, for live data: when the peer is behind (the
+    /// window is full), messages wait in a queue of at most [`WINDOW`] messages and
+    /// [`WINDOW_BYTES`], and the oldest are dropped to make room. The peer learns how many were
+    /// dropped ([`ChannelReader::recv_frame`]). Don't mix it with [`ChannelWriter::send`] on one
+    /// channel: their messages may go out of order.
+    pub fn send_latest(&mut self, message: &[u8]) -> Result<()> {
+        if message.len() > MAX_MESSAGE {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "message too large")));
+        }
+        if self.closed || self.outbound.is_closed() {
+            return Err(self.ended());
+        }
+        let mut latest = lock(&self.latest.state);
+        latest.queue.push_back(message.to_vec());
+        latest.bytes += message.len();
+        while latest.queue.len() > WINDOW || (latest.bytes > WINDOW_BYTES && latest.queue.len() > 1) {
+            let old = latest.queue.pop_front().expect("not empty");
+            latest.bytes -= old.len();
+            latest.dropped += 1;
+        }
+        drop(latest);
+        self.latest.notify.notify_one();
+        Ok(())
     }
 
     /// Messages we may send before the peer's app reads some (at most [`WINDOW`]).
@@ -658,6 +785,7 @@ enum Pumped {
 /// Frames we sent and the peer hasn't acknowledged yet.
 enum Sent {
     Data(Vec<u8>),
+    Skip(u64),
     Fin,
 }
 
@@ -686,6 +814,12 @@ struct Driver {
     outbound: mpsc::UnboundedReceiver<Outbound>,
     inbound: mpsc::UnboundedSender<Inbound>,
     credit: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    latest: Arc<LatestQueue>,
+    /// The app closed while `latest` still held messages: FIN goes once they're out.
+    fin_after_latest: bool,
+    /// `consumed.bytes` when we last sent ACK.
+    bytes_acked_to_peer: u64,
     state: watch::Sender<ChannelState>,
     attach: mpsc::Receiver<Attach>,
 }
@@ -696,13 +830,15 @@ impl Driver {
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
         let (attach_tx, attach) = mpsc::channel(2);
         let (state, state_rx) = watch::channel(ChannelState::Open);
-        let consumed = Arc::new(Consumed { count: AtomicU64::new(0), notify: Notify::new() });
+        let consumed = Arc::new(Consumed { count: AtomicU64::new(0), bytes: AtomicU64::new(0), notify: Notify::new() });
         let credit = Arc::new(Semaphore::new(WINDOW));
+        let bytes = Arc::new(Semaphore::new(WINDOW_BYTES));
+        let latest = Arc::new(LatestQueue::default());
         let _tag = node.tag(peer, protocol.to_string());
         lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
-            writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), state: state_rx, closed: false },
+            writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), bytes: bytes.clone(), latest: latest.clone(), state: state_rx, closed: false },
         };
         let driver = Driver {
             _tag,
@@ -724,6 +860,10 @@ impl Driver {
             outbound,
             inbound,
             credit,
+            bytes,
+            latest,
+            fin_after_latest: false,
+            bytes_acked_to_peer: 0,
             state,
             attach,
         };
@@ -755,6 +895,7 @@ impl Driver {
         lock(&self.node.resumable).channels.remove(&self.id);
         self.state.send_replace(ChannelState::Closed(end));
         self.credit.close();
+        self.bytes.close();
     }
 
     /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
@@ -788,6 +929,7 @@ impl Driver {
         for sent in &self.unacked {
             let frame = match sent {
                 Sent::Data(message) => Frame::Data(message.clone()),
+                Sent::Skip(n) => Frame::Skip(*n),
                 Sent::Fin => Frame::Fin,
             };
             write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await?;
@@ -799,8 +941,11 @@ impl Driver {
     fn drop_acked(&mut self, upto: u64) {
         while self.base < upto {
             match self.unacked.pop_front() {
-                Some(Sent::Data(_)) => self.credit.add_permits(1),
-                Some(Sent::Fin) => {}
+                Some(Sent::Data(message)) => {
+                    self.credit.add_permits(1);
+                    self.bytes.add_permits(byte_permits(message.len()) as usize);
+                }
+                Some(Sent::Fin | Sent::Skip(_)) => {}
                 None => break, // the peer claims more than we sent; ignore the excess
             }
             self.base += 1;
@@ -812,7 +957,15 @@ impl Driver {
     }
 
     async fn pump(&mut self, mut link: Link) -> Pumped {
-        let mut closed = lock(&self.node.resumable).closed.subscribe();
+        let (mut closed, mut going_away) = {
+            let resumable = lock(&self.node.resumable);
+            (resumable.closed.subscribe(), resumable.going_away.subscribe())
+        };
+        let latest = self.latest.clone();
+        if let Err(e) = self.pull_latest(&mut link).await {
+            tracing::debug!(peer = %self.peer, error = %e, "channel stream broke");
+            return Pumped::Lost;
+        }
         loop {
             if self.done() {
                 // Let the peer read our last ACK, then wait for it to close its side too.
@@ -827,8 +980,9 @@ impl Driver {
                     None => Ok(()),
                 },
                 frame = link.frames.recv() => match frame {
+                    // An ACK may make room for what `send_latest` queued.
                     Some(Ok(frame)) => match self.on_frame(frame, &mut link).await {
-                        Ok(None) => Ok(()),
+                        Ok(None) => self.pull_latest(&mut link).await,
                         Ok(Some(end)) => return end,
                         Err(e) => Err(e),
                     },
@@ -850,6 +1004,14 @@ impl Driver {
                     self.ack(&mut link).await
                 }
                 () = self.consumed.notify.notified() => self.ack(&mut link).await,
+                () = latest.notify.notified() => self.pull_latest(&mut link).await,
+                Ok(restarting) = async { going_away.wait_for(Option::is_some).await.map(|r| r.unwrap_or_default()) } => {
+                    let _ = write_frame(&mut link.write, &Frame::GoAway { restarting }, self.peer, &self.node.meter).await;
+                    // Until the peer has it and drops its end: closing the connection right away could lose it.
+                    let _ = link.write.close().await;
+                    let _ = crate::rt::timeout(GOODBYE, async { while link.frames.recv().await.is_some() {} }).await;
+                    return Pumped::Ended(CloseReason::Closed);
+                }
                 peer = closed.recv() => match peer {
                     // A repeated ACK changes nothing for the peer, and fails on a dead stream.
                     Ok(peer) if peer != self.peer => Ok(()),
@@ -874,6 +1036,13 @@ impl Driver {
                     return Ok(Some(Pumped::Ended(CloseReason::Reset)));
                 }
             }
+            Frame::Skip(lost) if !self.peer_fin => {
+                self.received += 1;
+                if self.reader_gone || self.inbound.send(Inbound::Gap(lost)).is_err() {
+                    self.consumed.count.fetch_add(1, Ordering::Relaxed);
+                    self.ack(link).await?;
+                }
+            }
             Frame::Fin if !self.peer_fin => {
                 self.received += 1;
                 self.peer_fin = true;
@@ -884,6 +1053,7 @@ impl Driver {
             }
             Frame::Ack(upto) => self.drop_acked(upto),
             Frame::Reset => return Ok(Some(Pumped::Ended(CloseReason::Reset))),
+            Frame::GoAway { restarting } => return Ok(Some(Pumped::Ended(CloseReason::PeerShutdown { restarting }))),
             other => {
                 let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
                 return Ok(Some(Pumped::Ended(CloseReason::Protocol(format!("unexpected {other:?}")))));
@@ -901,7 +1071,11 @@ impl Driver {
                 self.unacked.push_back(Sent::Data(message.clone()));
                 Ok(Some(Frame::Data(message)))
             }
-            // close(), or every writer handle dropped.
+            // close(), or every writer handle dropped, while `send_latest` messages wait: after them.
+            Some(Outbound::Fin) | None if !self.fin_queued && !lock(&self.latest.state).queue.is_empty() => {
+                self.fin_after_latest = true;
+                Ok(None)
+            }
             Some(Outbound::Fin) | None if !self.fin_queued => {
                 self.fin_queued = true;
                 self.unacked.push_back(Sent::Fin);
@@ -912,12 +1086,54 @@ impl Driver {
         }
     }
 
-    /// Acknowledges what the app has read, every half window or once it has caught up.
+    /// Sends what [`ChannelWriter::send_latest`] queued, as far as the window allows: a SKIP first
+    /// for what it dropped, and FIN once it's empty if the app has closed.
+    async fn pull_latest(&mut self, link: &mut Link) -> std::io::Result<()> {
+        while !self.fin_queued {
+            let next = {
+                let mut latest = lock(&self.latest.state);
+                match latest.queue.front() {
+                    None => None,
+                    Some(front) => {
+                        let (Ok(permit), Ok(bytes)) = (self.credit.try_acquire(), self.bytes.try_acquire_many(byte_permits(front.len()))) else {
+                            return Ok(()); // the window is full; an ACK brings us back
+                        };
+                        permit.forget();
+                        bytes.forget();
+                        let message = latest.queue.pop_front().expect("not empty");
+                        latest.bytes -= message.len();
+                        Some((message, std::mem::take(&mut latest.dropped)))
+                    }
+                }
+            };
+            let Some((message, dropped)) = next else {
+                if self.fin_after_latest {
+                    self.fin_queued = true;
+                    self.unacked.push_back(Sent::Fin);
+                    write_frame(&mut link.write, &Frame::Fin, self.peer, &self.node.meter).await?;
+                }
+                return Ok(());
+            };
+            if dropped > 0 {
+                self.unacked.push_back(Sent::Skip(dropped));
+                write_frame(&mut link.write, &Frame::Skip(dropped), self.peer, &self.node.meter).await?;
+            }
+            self.unacked.push_back(Sent::Data(message.clone()));
+            write_frame(&mut link.write, &Frame::Data(message), self.peer, &self.node.meter).await?;
+        }
+        Ok(())
+    }
+
+    /// Acknowledges what the app has read, every half window (in messages or bytes) or once it
+    /// has caught up.
     async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
-        let consumed = self.consumed.count.load(Ordering::Relaxed);
-        if consumed > self.acked_to_peer && (consumed - self.acked_to_peer >= WINDOW as u64 / 2 || consumed == self.received) {
+        let (consumed, bytes) = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        // After a resume, `acked_to_peer` is what we had received, which the app may not have read yet.
+        let half = consumed.saturating_sub(self.acked_to_peer) >= WINDOW as u64 / 2
+            || bytes.saturating_sub(self.bytes_acked_to_peer) >= WINDOW_BYTES as u64 / 2;
+        if consumed > self.acked_to_peer && (half || consumed == self.received) {
             write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
-            self.acked_to_peer = consumed;
+            (self.acked_to_peer, self.bytes_acked_to_peer) = (consumed, bytes);
         }
         Ok(())
     }
@@ -928,6 +1144,7 @@ impl Driver {
         self.state.send_replace(ChannelState::Stalled);
         tracing::debug!(peer = %self.peer, protocol = %self.protocol, opener = self.opener, "resuming channel");
         let deadline = crate::rt::Instant::now() + RESUME_TIMEOUT;
+        let mut going_away = lock(&self.node.resumable).going_away.subscribe();
         let mut tries = 0u32;
         loop {
             let node = self.node.clone();
@@ -945,6 +1162,8 @@ impl Driver {
             };
             tokio::select! {
                 () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
+                // No stream to say goodbye on.
+                Ok(()) = async { going_away.wait_for(Option::is_some).await.map(|_| ()) } => return Err(CloseReason::Closed),
                 Some(attach) = self.attach.recv() => return Ok(attach),
                 outcome = attempt => match outcome {
                     Ok(attach) => return Ok(attach),
@@ -1015,6 +1234,9 @@ mod tests {
             Frame::Ack(42),
             Frame::Fin,
             Frame::Reset,
+            Frame::GoAway { restarting: true },
+            Frame::GoAway { restarting: false },
+            Frame::Skip(3),
         ];
         for frame in frames {
             let bytes = frame.encode();
@@ -1024,5 +1246,6 @@ mod tests {
         assert!(Frame::decode(2, vec![0; 7]).is_err(), "short ACK");
         assert!(Frame::decode(3, vec![1]).is_err(), "FIN with a body");
         assert!(Frame::decode(9, Vec::new()).is_err(), "unknown type");
+        assert!(Frame::decode(6, vec![2]).is_err(), "GOAWAY with a bad flag");
     }
 }

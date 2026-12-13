@@ -175,6 +175,7 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     let a_hello = wa.request(json!({ "op": "hello", "version": 1 })).await;
     let b_hello = wb.request(json!({ "op": "hello", "version": 1 })).await;
     assert_eq!(a_hello["limits"]["window"], 16);
+    assert_eq!(a_hello["limits"]["windowBytes"], 4 * 1024 * 1024);
 
     wb.request(json!({ "op": "register", "protocol": ECHO })).await;
     // A knows only B's id and hint, as an app would from wherever B published it.
@@ -213,6 +214,27 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(http(a.ws, "GET", "/admin", None).await.1["channels"], 0);
     let status = wa.request(json!({ "op": "status" })).await;
     assert!(status["connections"].as_array().unwrap().iter().any(|c| c["peer"] == b_hello["peerId"]));
+
+    // A live channel: B's sends never wait. It stays open across A's restart below.
+    wb.request(json!({ "op": "register", "protocol": "/test/live/1", "framing": "live" })).await;
+    let live_a = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": "/test/live/1" })).await["ch"].as_u64().unwrap();
+    let incoming = wb.event("incoming", None).await;
+    assert_eq!(incoming["framing"], "live");
+    let live_b = incoming["ch"].as_u64().unwrap();
+    wb.send(live_b, b"now").await;
+    assert_eq!(wa.data(live_a).await, b"now");
+
+    // Blocking a relay from the admin API: it shows in the relay book, and unblocking undoes it.
+    let some_relay = libp2p_rtc::PeerId::random().to_string();
+    let some_relay = some_relay.as_str();
+    assert_eq!(http(a.ws, "POST", &format!("/admin/relays/{some_relay}/block"), None).await.0, 204);
+    let book = http(a.ws, "GET", "/admin", None).await.1["relayBook"].clone();
+    let entry = book.as_array().unwrap().iter().find(|r| r["id"] == some_relay).expect("in the book").clone();
+    assert_eq!((entry["blocked"].clone(), entry["standing"].clone()), (json!(true), json!("blocked")));
+    assert_eq!(http(a.ws, "DELETE", &format!("/admin/relays/{some_relay}/block"), None).await.0, 204);
+    let book = http(a.ws, "GET", "/admin", None).await.1["relayBook"].clone();
+    assert!(book.as_array().unwrap().iter().any(|r| r["id"] == some_relay && r["blocked"] == false));
+    assert_eq!(http(a.ws, "POST", "/admin/relays/nonsense/block", None).await.0, 400);
 
     // Anything before hello ends the session.
     let mut rude = Client::new(a.ws, "").await;
@@ -255,6 +277,9 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(changed["overriddenByFlags"], json!(["auto-relay"]));
     let close = wa.next(|m| matches!(m, Message::Close(_))).await;
     assert!(matches!(close, Message::Close(Some(f)) if u16::from(f.code) == 1012));
+    // B hears that A is restarting at once, not after a minute of trying to resume.
+    let closed = tokio::time::timeout(Duration::from_secs(5), wb.event("closed", Some(live_b))).await.expect("told at once");
+    assert_eq!(closed["error"]["code"], "peer_restarting");
 
     let mut wa = Client::new(a.ws, "?token=s3cret").await;
     let again = wa.request(json!({ "op": "hello", "version": 1 })).await;
@@ -606,7 +631,7 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     let relay_id = wr.request(json!({ "op": "hello", "version": 1 })).await["peerId"].as_str().unwrap().to_owned();
     let (mut wp, mut ws) = (Client::new(publisher.ws, "").await, Client::new(listener.ws, "").await);
     wp.request(json!({ "op": "hello", "version": 1 })).await;
-    ws.request(json!({ "op": "hello", "version": 1 })).await;
+    let listener_id = ws.request(json!({ "op": "hello", "version": 1 })).await["peerId"].clone();
 
     let published = wp.request(json!({ "op": "publish", "via": [format!("{listen}/p2p/{relay_id}")] })).await;
     let (ch_p, ticket) = (published["ch"].as_u64().unwrap(), published["ticket"].clone());
@@ -615,6 +640,7 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     let bad = ws.try_request(json!({ "op": "subscribe", "ticket": "rts1.nope" })).await;
     assert_eq!(bad["err"]["code"], "bad_ticket");
     let ch_s = ws.request(json!({ "op": "subscribe", "ticket": ticket })).await["ch"].as_u64().unwrap();
+    assert_eq!(wp.event("subscribed", Some(ch_p)).await["peer"], listener_id, "the relay says who subscribed");
 
     for i in 0..5u8 {
         wp.send(ch_p, &[i; 100]).await;
