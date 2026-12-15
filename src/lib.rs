@@ -44,6 +44,8 @@ pub use channel::{
     RESUME_TIMEOUT, WINDOW, WINDOW_BYTES,
 };
 pub mod metering;
+pub mod onionrelay;
+pub use onionrelay::OnionRelayLimits;
 pub mod probe;
 pub mod replicate;
 pub use replicate::{Frame, PublishOptions, Publication, ReplicateLimits, Subscription, Ticket};
@@ -135,6 +137,10 @@ pub struct RelayLimits {
     /// replication announce none.
     #[serde(default)]
     pub replicate: Option<ReplicateLimits>,
+    /// Pipes to onion addresses for peers without Tor (see [`onionrelay`]); `None` doesn't serve
+    /// them. Relays from before onion relaying announce none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onion: Option<OnionRelayLimits>,
 }
 
 impl Default for RelayLimits {
@@ -148,6 +154,7 @@ impl Default for RelayLimits {
             max_reservations: 128,
             terms: Terms::default(),
             replicate: Some(ReplicateLimits::default()),
+            onion: Some(OnionRelayLimits::default()),
         }
     }
 }
@@ -616,6 +623,8 @@ impl Node {
             }
             tor
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let tor_client = tor.client();
         #[cfg(feature = "nodetrust")]
         let cert = config.nodetrust.as_ref().map(|_| nodetrust::wss::CertHandle::default());
         #[cfg(not(target_arch = "wasm32"))]
@@ -626,10 +635,11 @@ impl Node {
             #[cfg(feature = "nodetrust")]
             cert: cert.clone(),
         };
+        let pipes = onionrelay::Dialer::new(ledger.clone());
         #[cfg(not(target_arch = "wasm32"))]
-        let mut swarm = build_swarm(&config, &ledger, &relaying, extra, permits.clone()).await?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, extra, permits.clone(), pipes.clone()).await?;
         #[cfg(target_arch = "wasm32")]
-        let mut swarm = build_swarm(&config, &ledger, &relaying, permits.clone())?;
+        let mut swarm = build_swarm(&config, &ledger, &relaying, permits.clone(), pipes.clone())?;
         let peer_id = *swarm.local_peer_id();
 
         let mut pending: HashMap<ListenerId, Multiaddr> = HashMap::new();
@@ -656,6 +666,7 @@ impl Node {
         }
 
         let streams = swarm.behaviour().stream.new_control();
+        pipes.start(streams.clone());
         let (commands, command_rx) = mpsc::channel(32);
         let (events, event_rx) = mpsc::unbounded_channel();
         let meter: Shared<Meter> = Arc::default();
@@ -678,6 +689,8 @@ impl Node {
         event_loop.wot = wot.clone();
         event_loop.relay_family = config.relay_family.clone();
         let replicate_fill = event_loop.relay_load.replicate.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let onion_fill = event_loop.relay_load.onion.clone();
         event_loop.circuit_permits = permits;
         event_loop.update_relaying();
         rt::spawn(event_loop.run());
@@ -713,6 +726,21 @@ impl Node {
         let replicate = config.relay.as_ref().filter(|_| !onion_only).and_then(|l| Some((l.replicate.clone()?, l.terms.clone())));
         if let Some((limits, terms)) = replicate {
             replicate::serve(&node, limits, terms, replicate_fill)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(l) = config.relay.as_ref().filter(|_| !onion_only)
+            && let Some(limits) = l.onion.clone()
+        {
+            let relay = onionrelay::Relay {
+                limits,
+                max_bytes: l.max_circuit_bytes,
+                max_duration: l.max_circuit_duration,
+                terms: l.terms.clone(),
+                tor: tor_client,
+                pipe_to: config.onion.pipe_to,
+                fill: onion_fill,
+            };
+            onionrelay::serve(&node, relay)?;
         }
         if !onion_only {
             probe::serve(&node)?;
@@ -863,6 +891,8 @@ impl Node {
 
     /// `always`: dial even while connected (a connection of the wrong kind for a tor policy).
     async fn dial_once(&self, peer: PeerId, addrs: Vec<Multiaddr>, always: bool) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        let addrs = self.through_onion_relays(addrs);
         // Connect to each relay first and wait for identify: it tells us our public address, which
         // DCUtR offers the other side. Dialling the circuit cold races that and the punch fails.
         let relays: HashMap<PeerId, Multiaddr> = addrs.iter().filter_map(relay_of).collect();
@@ -885,6 +915,28 @@ impl Node {
         let mut addrs = addrs;
         addrs.sort_by_key(discovery::rank);
         self.dial_peer(peer, addrs, always).await
+    }
+
+    /// Browsers have no Tor: onion addresses go through up to 2 relays that pipe them (see
+    /// [`onionrelay`]), and are dropped when we know none.
+    #[cfg(target_arch = "wasm32")]
+    fn through_onion_relays(&self, addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+        let bare_onion = |a: &Multiaddr| matches!(a.iter().next(), Some(Protocol::Onion3(_)));
+        if !addrs.iter().any(bare_onion) {
+            return addrs;
+        }
+        let relays = {
+            let book = lock(&self.relay_book);
+            let ledger = lock(&self.ledger);
+            let loopback = platform::page_on_loopback();
+            autorelay::onion_relays(&book, &ledger, self.peer_id, 2, |a| platform::browser_dialable(a, loopback))
+        };
+        if relays.is_empty() {
+            tracing::debug!("no relay pipes onion addresses: can't dial them");
+        }
+        let mut piped = onionrelay::through(&addrs, &relays);
+        piped.extend(addrs.into_iter().filter(|a| !bare_onion(a)));
+        piped
     }
 
     async fn dial_direct(&self, peer: PeerId, addrs: Vec<Multiaddr>) -> Result<()> {
@@ -1109,6 +1161,7 @@ async fn build_swarm(
     relaying: &Arc<AtomicBool>,
     mut extra: Extra,
     permits: platform::CircuitPermits,
+    pipes: onionrelay::Dialer,
 ) -> Result<Swarm<Behaviour>> {
     let setup = |e: &dyn std::fmt::Display| Error::Setup(e.to_string());
     let relay_limits = config.relay.clone();
@@ -1153,9 +1206,10 @@ async fn build_swarm(
         .with_quic()
         .with_other_transport(|key| {
             use libp2p::Transport as _;
-            let relayed = secure(gated, key)?;
-            // Circuits first: their addresses start with the relay's, which the others would dial.
-            Ok::<_, BoxError>(relayed.or_transport(extra.transport(key)?).map(|either, _| either.into_inner()).boxed())
+            let or = |a: Muxed, b: Muxed| a.or_transport(b).map(|either, _| either.into_inner()).boxed();
+            // Onion pipes, then circuits: their addresses start with the relay's, which the
+            // others would dial, and onion pipes' look like circuits.
+            Ok::<_, BoxError>(or(secure(pipes, key)?, or(secure(gated, key)?, extra.transport(key)?)))
         })
         .map_err(|e| setup(&e))?;
     Ok(if config.dns {
@@ -1251,7 +1305,13 @@ fn upgrade_tor(
 /// Browsers dial secure websockets (the only sockets they have) and are reached through relay
 /// circuits; they can't listen, punch holes or relay.
 #[cfg(target_arch = "wasm32")]
-fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBool>, permits: platform::CircuitPermits) -> Result<Swarm<Behaviour>> {
+fn build_swarm(
+    config: &Config,
+    ledger: &Shared<Ledger>,
+    relaying: &Arc<AtomicBool>,
+    permits: platform::CircuitPermits,
+    pipes: onionrelay::Dialer,
+) -> Result<Swarm<Behaviour>> {
     use libp2p::Transport as _;
     type Muxed = libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>;
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1279,8 +1339,16 @@ fn build_swarm(config: &Config, ledger: &Shared<Ledger>, relaying: &Arc<AtomicBo
                 .multiplex(yamux::Config::default())
                 .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
                 .boxed();
-            // Circuits first: their addresses start with the relay's, which websockets would dial.
-            Ok::<_, BoxError>(relayed.or_transport(websocket).map(|either, _| either.into_inner()).boxed())
+            let pipes: Muxed = pipes
+                .upgrade(libp2p::core::upgrade::Version::V1)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
+                .boxed();
+            let or = |a: Muxed, b: Muxed| a.or_transport(b).map(|either, _| either.into_inner()).boxed();
+            // Onion pipes, then circuits: their addresses start with the relay's, which websockets
+            // would dial, and onion pipes' look like circuits.
+            Ok::<_, BoxError>(or(pipes, or(relayed, websocket)))
         })
         .map_err(|e| setup(&e))?
         .with_behaviour(|key| behaviour(key, Some(relay_client), None, ledger, relaying, Features::default()))
@@ -1615,6 +1683,8 @@ struct RelayLoad {
     circuits: usize,
     /// Replicator streams' share of their limits, in percent (see `replicate::serve`).
     replicate: Arc<std::sync::atomic::AtomicU8>,
+    /// Onion pipes' share of their limits, in percent (see `onionrelay::serve`).
+    onion: Arc<std::sync::atomic::AtomicU8>,
     /// What we announce.
     level: Load,
 }
@@ -1624,7 +1694,8 @@ impl RelayLoad {
     fn fill(&self, limits: &RelayLimits) -> f64 {
         let share = |n: usize, max: usize| if max == 0 { 1.0 } else { n as f64 / max as f64 };
         let replicate = f64::from(self.replicate.load(Ordering::Relaxed)) / 100.0;
-        share(self.reservations, limits.max_reservations).max(share(self.circuits, limits.max_circuits)).max(replicate)
+        let onion = f64::from(self.onion.load(Ordering::Relaxed)) / 100.0;
+        share(self.reservations, limits.max_reservations).max(share(self.circuits, limits.max_circuits)).max(replicate).max(onion)
     }
 }
 
