@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The logo (site/logo.svg): two peers, one line through the NAT wall. Its 64-unit mark,
+     centred; everything stays inside the 66 dp circle launchers may mask to. Also the
+     monochrome layer (themed icons use only its alpha). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="22"
+        android:translateY="22">
+        <path
+            android:pathData="M32,6v15M32,43v15"
+            android:strokeColor="#F1F5F3"
+            android:strokeLineCap="round"
+            android:strokeWidth="6" />
+        <path
+            android:pathData="M18,32h28"
+            android:strokeColor="#5EEAD4"
+            android:strokeLineCap="round"
+            android:strokeWidth="4" />
+        <path
+            android:fillColor="#F1F5F3"
+            android:pathData="M5,32a6,6 0,1 0,12 0a6,6 0,1 0,-12 0M47,32a6,6 0,1 0,12 0a6,6 0,1 0,-12 0" />
+    </group>
+</vector>
