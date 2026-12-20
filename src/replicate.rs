@@ -7,7 +7,10 @@
 //! 16-byte id; the relay answers `OK` or `ERROR reason`. Then the publisher sends `DATA`, the
 //! relay forwards it to subscribers, and ends them with `END` once the publisher closes. `PAY`
 //! (either way from the relay) means "out of credit": frames are dropped until the peer pays
-//! with [`Node::buy_credit`]. `JOINED peer` and `LEFT peer` tell the publisher who subscribes;
+//! with [`Node::buy_credit`]. A publisher that stays out of credit for
+//! [`ReplicateLimits::unpaid_grace`] gets `ERROR unpaid` and the stream closes; its subscribers'
+//! streams there close without `END`, so they try the ticket's other relays, and the publisher
+//! moves to another relay. `JOINED peer` and `LEFT peer` tell the publisher who subscribes;
 //! publishers that predate them ignore them.
 //!
 //! `/libp2p-rtc/replicate/2` is the same plus `HEADER`: a frame the relay keeps and sends each new
@@ -47,6 +50,8 @@ pub const MAX_PAYLOAD: usize = MAX_FRAME - OVERHEAD;
 const PAY_BYTES: u64 = 64 * 1024 * 1024;
 /// How often a relay asks again while a peer's credit stays short.
 const PAY_AGAIN: Duration = Duration::from_secs(10);
+/// How long a publisher leaves a relay alone after it cut the stream (`ERROR unpaid`).
+const CUT_AVOID: Duration = Duration::from_secs(10 * 60);
 /// The first message has to arrive this soon, and relays to answer it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A subscriber that reaches none of the ticket's relays for this long gives up.
@@ -100,6 +105,14 @@ pub struct ReplicateLimits {
     pub grace: Duration,
     /// Bytes per second to all subscribers together; `None` is unlimited.
     pub rate: Option<u64>,
+    /// How long a publisher may stay out of credit (asked to pay all along) before we close its
+    /// stream with `ERROR unpaid`, so it moves to another relay instead of uploading into nothing.
+    #[serde(default = "unpaid_grace")]
+    pub unpaid_grace: Duration,
+}
+
+fn unpaid_grace() -> Duration {
+    Duration::from_secs(30)
 }
 
 impl Default for ReplicateLimits {
@@ -114,6 +127,7 @@ impl Default for ReplicateLimits {
             idle: Duration::from_secs(60),
             grace: Duration::from_secs(30),
             rate: None,
+            unpaid_grace: unpaid_grace(),
         }
     }
 }
@@ -280,20 +294,60 @@ struct QueueState {
     frames: VecDeque<(u8, Arc<[u8]>)>,
     bytes: usize,
     ended: bool,
+    /// The stream went away here without ending: close without `END`, so the subscriber tries
+    /// the ticket's other relays.
+    broken: bool,
+}
+
+/// Where a room's publisher stands. A room that ends (`END`) or is cut is removed: no state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Its stream is up and its frames go out.
+    Live,
+    /// Its frames are dropped for want of credit, since then; past `unpaid_grace` it's cut.
+    Unpaid { since: rt::Instant },
+    /// Its stream broke then; past `grace` the room ends.
+    Away { since: rt::Instant },
+}
+
+/// What [`Hub::frame`] did with a publisher's frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Forwarded,
+    /// Out of credit: dropped, the stream goes on for now.
+    Dropped,
+    /// Out of credit too long: `ERROR unpaid` is queued for the publisher and the room is gone.
+    Cut,
+    /// Not this stream's room any more (taken over, or ended): stop reading.
+    Stop,
+}
+
+/// How a publisher opens a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// `CREATE`: a new room, or its own room taken over again.
+    Create,
+    /// `MIRROR`: a new room only.
+    Mirror,
 }
 
 struct Room {
     publisher: PeerId,
     /// Bumped when the publisher takes the stream over again; the old reader stops.
     generation: u64,
+    phase: Phase,
     last_frame: rt::Instant,
-    /// When the publisher's stream broke, if it did.
-    gone: Option<rt::Instant>,
     subscribers: Vec<Arc<Queue>>,
     /// Messages for the publisher's current stream (`JOINED`, `LEFT`, `PAY`).
     to_publisher: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     /// The publisher's latest `HEADER`.
     header: Option<Arc<[u8]>>,
+}
+
+impl Room {
+    fn new(publisher: PeerId, to_publisher: mpsc::UnboundedSender<(u8, Vec<u8>)>) -> Room {
+        Room { publisher, generation: 0, phase: Phase::Live, last_frame: rt::Instant::now(), subscribers: Vec::new(), to_publisher, header: None }
+    }
 }
 
 struct Hub {
@@ -307,12 +361,106 @@ struct Hub {
 
 impl Hub {
     fn end(&mut self, id: &Id) {
+        self.close(id, |state| state.ended = true);
+    }
+
+    /// Ends `id` here only: subscribers' streams close without `END`.
+    fn cut(&mut self, id: &Id) {
+        self.close(id, |state| state.broken = true);
+    }
+
+    fn close(&mut self, id: &Id, mark: impl Fn(&mut QueueState)) {
         if let Some(room) = self.rooms.remove(id) {
             for queue in room.subscribers {
-                lock_queue(&queue).ended = true;
+                mark(&mut lock_queue(&queue));
                 queue.notify.notify_one();
             }
         }
+    }
+
+    /// The room for `id`'s stream from `publisher`, whose messages go to `out`; its generation.
+    /// `Create` takes the publisher's own room over again (and sends `OK` and who's there), or
+    /// makes one and sends `OK`; `Mirror` only makes one, and the caller says `OK` once upstream.
+    fn open(&mut self, id: Id, publisher: PeerId, out: &mpsc::UnboundedSender<(u8, Vec<u8>)>, opening: Opening) -> std::result::Result<u64, &'static str> {
+        let (max_streams, per_publisher) = (self.limits.max_streams, self.limits.max_streams_per_publisher);
+        let theirs = self.rooms.values().filter(|room| room.publisher == publisher).count();
+        let count = self.rooms.len();
+        match self.rooms.get_mut(&id) {
+            Some(room) if room.publisher != publisher || opening == Opening::Mirror => Err("taken"),
+            Some(room) => {
+                room.generation += 1;
+                room.phase = Phase::Live;
+                room.last_frame = rt::Instant::now();
+                room.to_publisher = out.clone();
+                // Taking the stream over again: who's still there.
+                let _ = out.send((OK, Vec::new()));
+                for queue in &room.subscribers {
+                    let _ = out.send((JOINED, queue.peer.to_bytes()));
+                }
+                Ok(room.generation)
+            }
+            None if count >= max_streams || theirs >= per_publisher => Err("full"),
+            None => {
+                self.rooms.insert(id, Room::new(publisher, out.clone()));
+                if opening == Opening::Create {
+                    let _ = out.send((OK, Vec::new()));
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    fn is_current(&self, id: &Id, generation: u64) -> bool {
+        self.rooms.get(id).is_some_and(|room| room.generation == generation)
+    }
+
+    /// A publisher's frame (`DATA` or `HEADER`) for generation `generation` of `id`, and whether it
+    /// was paid for: the one place a room's phase moves while its publisher is there.
+    fn frame(&mut self, id: &Id, generation: u64, kind: u8, frame: Vec<u8>, credit: Credit) -> Verdict {
+        let unpaid_grace = self.limits.unpaid_grace;
+        let Some(room) = self.rooms.get_mut(id).filter(|room| room.generation == generation) else { return Verdict::Stop };
+        if credit == Credit::Out {
+            let now = rt::Instant::now();
+            match room.phase {
+                Phase::Unpaid { since } if now.duration_since(since) > unpaid_grace => {
+                    let _ = room.to_publisher.send((ERROR, b"unpaid".to_vec()));
+                    self.cut(id);
+                    return Verdict::Cut;
+                }
+                Phase::Unpaid { .. } => {}
+                Phase::Live | Phase::Away { .. } => room.phase = Phase::Unpaid { since: now },
+            }
+            return Verdict::Dropped;
+        }
+        room.phase = Phase::Live;
+        match kind {
+            HEADER => self.set_header(id, frame.into()),
+            _ => self.push(id, DATA, frame.into()),
+        }
+        Verdict::Forwarded
+    }
+
+    /// Generation `generation`'s publisher stream ended: closed (`broken: false`, the room ends),
+    /// or broke (it waits out `grace` for the publisher to come back).
+    fn publisher_left(&mut self, id: &Id, generation: u64, broken: bool) {
+        if !self.is_current(id, generation) {
+            return;
+        }
+        if broken {
+            self.rooms.get_mut(id).expect("current").phase = Phase::Away { since: rt::Instant::now() };
+        } else {
+            self.end(id);
+        }
+    }
+
+    /// Rooms whose publisher didn't come back in time, or that went quiet.
+    fn expired(&self) -> Vec<Id> {
+        let (grace, idle) = (self.limits.grace, self.limits.idle);
+        let expired = |room: &Room| match room.phase {
+            Phase::Away { since } if since.elapsed() > grace => true,
+            _ => room.last_frame.elapsed() > idle,
+        };
+        self.rooms.iter().filter(|(_, room)| expired(room)).map(|(id, _)| *id).collect()
     }
 
     /// Keeps `header` for new subscribers of `id`, and queues it for the current ones that speak `/2`.
@@ -455,14 +603,7 @@ async fn reap(hub: Weak<Mutex<Hub>>, fill: Arc<std::sync::atomic::AtomicU8>) {
         let queued = hub.queued.load(std::sync::atomic::Ordering::Relaxed);
         let full = share(hub.rooms.len(), hub.limits.max_streams).max(share(queued, hub.limits.max_queued));
         fill.store((full.min(1.0) * 100.0) as u8, std::sync::atomic::Ordering::Relaxed);
-        let (grace, idle) = (hub.limits.grace, hub.limits.idle);
-        let done: Vec<Id> = hub
-            .rooms
-            .iter()
-            .filter(|(_, room)| room.gone.is_some_and(|at| at.elapsed() > grace) || room.last_frame.elapsed() > idle)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in done {
+        for id in hub.expired() {
             hub.end(&id);
         }
     }
@@ -605,55 +746,31 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
     let Some((source, addrs)) = relays_of(&upstream).into_iter().next().filter(|(source, _)| *source != node.peer_id()) else {
         return write_msg(&mut w, ERROR, b"bad addresses").await;
     };
-    let (out, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
-    let refused = {
-        let mut hub = lock_hub(&relay.hub);
-        let (max_streams, per_publisher) = (hub.limits.max_streams, hub.limits.max_streams_per_publisher);
-        let theirs = hub.rooms.values().filter(|room| room.publisher == publisher).count();
-        if hub.rooms.contains_key(&id) {
-            Some("taken")
-        } else if hub.rooms.len() >= max_streams || theirs >= per_publisher {
-            Some("full")
-        } else {
-            let room = Room { publisher, generation: 0, last_frame: rt::Instant::now(), gone: None, subscribers: Vec::new(), to_publisher: out.clone(), header: None };
-            hub.rooms.insert(id, room);
-            None
-        }
+    let (out, out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let opened = lock_hub(&relay.hub).open(id, publisher, &out, Opening::Mirror);
+    let generation = match opened {
+        Ok(generation) => generation,
+        Err(why) => return write_msg(&mut w, ERROR, why.as_bytes()).await,
     };
-    if let Some(why) = refused {
-        return write_msg(&mut w, ERROR, why.as_bytes()).await;
-    }
-    let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == 0 && room.publisher == publisher);
     let (mut ur, mut uw) = match rt::timeout(HANDSHAKE_TIMEOUT * 2, node.open_on(source, &addrs, SUBSCRIBE, &id)).await {
         Ok(Ok((ur, uw, _))) => (ur, uw),
         outcome => {
             let error = outcome.map_or_else(|_| "timed out".to_owned(), |o| o.err().map(|e| e.to_string()).unwrap_or_default());
             tracing::debug!(%source, %error, "couldn't mirror a stream from its relay");
-            {
-                let mut hub = lock_hub(&relay.hub);
-                if current(&hub) {
-                    hub.rooms.remove(&id);
-                }
-            }
+            lock_hub(&relay.hub).publisher_left(&id, generation, false);
             return write_msg(&mut w, ERROR, b"upstream").await;
         }
     };
     let _ = out.send((OK, Vec::new()));
-    let writer = rt::spawn(async move {
-        while let Some((kind, payload)) = out_rx.recv().await {
-            if write_msg(&mut w, kind, &payload).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (writer, writer_done) = spawn_writer(w, out_rx);
     // The publisher sends nothing more: its stream ending ends the mirror.
     let (closed_tx, mut closed) = tokio::sync::oneshot::channel::<()>();
     let watcher = rt::spawn(async move {
         while let Ok(Some(_)) = read_msg(&mut r).await {}
         let _ = closed_tx.send(());
     });
-    let paying = Arc::new(AtomicBool::new(false));
     let mut asked = None;
+    let mut cut = false;
     loop {
         let msg = tokio::select! {
             msg = read_msg(&mut ur) => msg,
@@ -669,100 +786,67 @@ async fn mirror(relay: &Relay, publisher: PeerId, id: Id, upstream: Vec<Multiadd
                 if let Some(owed) = relay.ask_to_pay(publisher, credit, &mut asked) {
                     let _ = out.send((PAY, owed));
                 }
-                if credit == Credit::Out {
-                    continue;
-                }
-                let taken_over = {
-                    let mut hub = lock_hub(&relay.hub);
-                    match (current(&hub), kind) {
-                        (false, _) => true,
-                        (true, DATA) => {
-                            hub.push(&id, DATA, frame.into());
-                            false
-                        }
-                        (true, _) => {
-                            hub.set_header(&id, frame.into());
-                            false
-                        }
+                match lock_hub(&relay.hub).frame(&id, generation, kind, frame, credit) {
+                    Verdict::Forwarded | Verdict::Dropped => {}
+                    Verdict::Cut => {
+                        cut = true;
+                        break;
                     }
-                };
-                if taken_over {
-                    break; // the publisher took the stream over here, or it ended
+                    Verdict::Stop => break, // the publisher took the stream over here, or it ended
                 }
             }
-            PAY => pay(&relay.node, source, &paying, &frame),
+            PAY => pay(&relay.node, source, &frame),
             END => break,
             _ => {}
         }
     }
-    {
-        let mut hub = lock_hub(&relay.hub);
-        if current(&hub) {
-            hub.end(&id);
-        }
-    }
+    lock_hub(&relay.hub).publisher_left(&id, generation, false);
     watcher.abort();
+    if cut {
+        let _ = rt::timeout(HANDSHAKE_TIMEOUT, writer_done).await;
+    }
     writer.abort();
     uw.close().await
 }
 
-async fn publish(relay: &Relay, peer: PeerId, id: Id, r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
-    let (out, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
-    let generation = {
-        let mut hub = lock_hub(&relay.hub);
-        let (max_streams, per_publisher) = (hub.limits.max_streams, hub.limits.max_streams_per_publisher);
-        let theirs = hub.rooms.values().filter(|room| room.publisher == peer).count();
-        let count = hub.rooms.len();
-        match hub.rooms.get_mut(&id) {
-            Some(room) if room.publisher != peer => Err("taken"),
-            Some(room) => {
-                room.generation += 1;
-                room.gone = None;
-                room.last_frame = rt::Instant::now();
-                room.to_publisher = out.clone();
-                // Taking the stream over again: who's still there.
-                let _ = out.send((OK, Vec::new()));
-                for queue in &room.subscribers {
-                    let _ = out.send((JOINED, queue.peer.to_bytes()));
-                }
-                Ok(room.generation)
-            }
-            None if count >= max_streams || theirs >= per_publisher => Err("full"),
-            None => {
-                let room = Room {
-                    publisher: peer,
-                    generation: 0,
-                    last_frame: rt::Instant::now(),
-                    gone: None,
-                    subscribers: Vec::new(),
-                    to_publisher: out.clone(),
-                    header: None,
-                };
-                hub.rooms.insert(id, room);
-                let _ = out.send((OK, Vec::new()));
-                Ok(0)
-            }
-        }
-    };
-    let generation = match generation {
-        Ok(generation) => generation,
-        Err(why) => return write_msg(&mut w, ERROR, why.as_bytes()).await,
-    };
-    // Subscribers' handlers write to the publisher too, so its messages go through one writer.
+/// Writes a publisher's messages (`OK`, `JOINED`, `LEFT`, `PAY`, `ERROR`) in order, from every
+/// handler of its room. `ERROR` is the last: the stream closes after it, and `done` fires.
+fn spawn_writer(mut w: WriteHalf<RawStream>, mut out_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>) -> (rt::JoinHandle, tokio::sync::oneshot::Receiver<()>) {
+    let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
     let writer = rt::spawn(async move {
         while let Some((kind, payload)) = out_rx.recv().await {
             if write_msg(&mut w, kind, &payload).await.is_err() {
                 break;
             }
+            if kind == ERROR {
+                let _ = w.close().await;
+                break;
+            }
         }
+        let _ = done_tx.send(());
     });
-    let result = take_frames(relay, peer, id, generation, &out, r).await;
-    writer.abort();
-    result
+    (writer, done)
 }
 
-/// Queues the publisher's frames for the subscribers until it closes, its stream breaks, or a
-/// newer stream of its own takes over.
+async fn publish(relay: &Relay, peer: PeerId, id: Id, r: ReadHalf<RawStream>, mut w: WriteHalf<RawStream>) -> std::io::Result<()> {
+    let (out, out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let opened = lock_hub(&relay.hub).open(id, peer, &out, Opening::Create);
+    let generation = match opened {
+        Ok(generation) => generation,
+        Err(why) => return write_msg(&mut w, ERROR, why.as_bytes()).await,
+    };
+    // Subscribers' handlers write to the publisher too, so its messages go through one writer.
+    let (writer, writer_done) = spawn_writer(w, out_rx);
+    let result = take_frames(relay, peer, id, generation, &out, r).await;
+    if matches!(result, Ok(Verdict::Cut)) {
+        let _ = rt::timeout(HANDSHAKE_TIMEOUT, writer_done).await;
+    }
+    writer.abort();
+    result.map(|_| ())
+}
+
+/// Queues the publisher's frames for the subscribers until it closes, its stream breaks, a newer
+/// stream of its own takes over, or it's cut for not paying (`Verdict::Cut`).
 async fn take_frames(
     relay: &Relay,
     peer: PeerId,
@@ -770,52 +854,31 @@ async fn take_frames(
     generation: u64,
     out: &mpsc::UnboundedSender<(u8, Vec<u8>)>,
     mut r: ReadHalf<RawStream>,
-) -> std::io::Result<()> {
-    let current = |hub: &Hub| hub.rooms.get(&id).is_some_and(|room| room.generation == generation);
+) -> std::io::Result<Verdict> {
     let mut asked = None;
     loop {
         match read_msg(&mut r).await {
-            Ok(Some((DATA, frame))) => {
+            Ok(Some((kind @ (DATA | HEADER), frame))) => {
                 let credit = relay.charge(peer, frame.len() + 5);
                 if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
                     let _ = out.send((PAY, owed));
                 }
-                if credit == Credit::Out {
-                    continue;
+                match lock_hub(&relay.hub).frame(&id, generation, kind, frame, credit) {
+                    Verdict::Forwarded | Verdict::Dropped => {}
+                    done => return Ok(done),
                 }
-                let mut hub = lock_hub(&relay.hub);
-                if !current(&hub) {
-                    return Ok(()); // taken over by a newer stream of the publisher's, or ended
-                }
-                hub.push(&id, DATA, frame.into());
-            }
-            Ok(Some((HEADER, frame))) => {
-                if relay.charge(peer, frame.len() + 5) == Credit::Out {
-                    continue;
-                }
-                let mut hub = lock_hub(&relay.hub);
-                if !current(&hub) {
-                    return Ok(());
-                }
-                hub.set_header(&id, frame.into());
             }
             // Newer kinds we don't know: ignored, so publishers can add them.
             Ok(Some(_)) => {}
             // The publisher closed: the stream is over.
             Ok(None) => {
-                let mut hub = lock_hub(&relay.hub);
-                if current(&hub) {
-                    hub.end(&id);
-                }
-                return Ok(());
+                lock_hub(&relay.hub).publisher_left(&id, generation, false);
+                return Ok(Verdict::Stop);
             }
             // Broken: wait out the grace period for the publisher to come back.
-            other => {
-                let mut hub = lock_hub(&relay.hub);
-                if current(&hub) {
-                    hub.rooms.get_mut(&id).expect("current").gone = Some(rt::Instant::now());
-                }
-                return other.map(|_| ());
+            Err(e) => {
+                lock_hub(&relay.hub).publisher_left(&id, generation, true);
+                return Err(e);
             }
         }
     }
@@ -873,12 +936,15 @@ async fn forward(
         }
     }
     loop {
-        let (frames, ended) = {
+        let (frames, ended, broken) = {
             let mut state = lock_queue(queue);
             let frames = std::mem::take(&mut state.frames);
             queued.fetch_sub(std::mem::take(&mut state.bytes), Ordering::Relaxed);
-            (frames, state.ended)
+            (frames, state.ended, state.broken)
         };
+        if broken {
+            return w.close().await;
+        }
         // The whole backlog in one write: flushing each frame can't keep up with a burst.
         let mut batch = Vec::new();
         for (kind, frame) in frames {
@@ -997,6 +1063,8 @@ impl Publication {
 /// What a link's reader reports to its [`PublishTask`].
 enum LinkEvent {
     Broken(PeerId),
+    /// The relay closed our stream with `ERROR` (`unpaid`: we were out of credit).
+    Cut { relay: PeerId, why: String },
     Joined { relay: PeerId, peer: PeerId },
     Left { relay: PeerId, peer: PeerId },
 }
@@ -1055,6 +1123,7 @@ impl Node {
             subscribers: subscribers_tx,
             header: None,
             next_canary: options_canary,
+            cut: HashMap::new(),
         };
         rt::spawn(task.run(rx));
         Ok(Publication { tx, ticket: ticket_rx, subscribers: subscribers_rx, cipher: cipher(&key), epoch, seq: 0, headers: 0 })
@@ -1122,11 +1191,15 @@ impl Node {
             .map_err(|_| Error::Replicate(format!("{relay} didn't answer")))??;
         let (node, events) = (self.downgrade(), events.clone());
         let reader = rt::spawn(async move {
-            let paying = Arc::new(AtomicBool::new(false));
             while let Ok(Some((kind, payload))) = read_msg(&mut r).await {
                 let peer = || PeerId::from_bytes(&payload).ok();
                 match kind {
-                    PAY => pay(&node, relay, &paying, &payload),
+                    PAY => pay(&node, relay, &payload),
+                    ERROR => {
+                        let why = String::from_utf8_lossy(&payload).into_owned();
+                        let _ = events.send(LinkEvent::Cut { relay, why });
+                        return;
+                    }
                     JOINED => {
                         if let Some(peer) = peer() {
                             let _ = events.send(LinkEvent::Joined { relay, peer });
@@ -1214,24 +1287,24 @@ async fn cut_off(node: &Node, relay: PeerId) {
 }
 
 /// Buys credit from `relay` after it said `PAY` (`payload`: what we owe, from relays that say), in
-/// the background so frames keep being read, and once at a time. A relay asks again while we're
-/// still short.
-fn pay(node: &WeakNode, relay: PeerId, paying: &Arc<AtomicBool>, payload: &[u8]) {
-    if paying.swap(true, Ordering::Relaxed) {
+/// the background so frames keep being read. One payment per relay at a time, whichever of our
+/// streams (publications, subscriptions, mirrors) it asked on; a relay asks again while we're
+/// still short. The payment stops if the node goes away.
+fn pay(node: &WeakNode, relay: PeerId, payload: &[u8]) {
+    if !lock(&node.payments).insert(relay) {
         return;
     }
     let owed = <[u8; 8]>::try_from(payload).map_or(0, u64::from_be_bytes);
     // Browsers hash on the page (in slices, or a worker): a big debt is paid over several asks.
     let bytes = if cfg!(target_arch = "wasm32") { PAY_BYTES } else { owed.max(PAY_BYTES) };
-    let (node, paying) = (node.clone(), paying.clone());
+    let node = node.clone();
     rt::spawn(async move {
-        if let Some(node) = node.upgrade() {
-            match node.buy_credit(relay, bytes).await {
-                Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
-                Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
-            }
+        match crate::buy_credit(&node, relay, bytes).await {
+            Ok(bytes) => tracing::debug!(%relay, bytes, "paid for replication"),
+            Err(Error::Shutdown) => {}
+            Err(e) => tracing::warn!(%relay, error = %e, "paying for replication failed"),
         }
-        paying.store(false, Ordering::Relaxed);
+        lock(&node.payments).remove(&relay);
     });
 }
 
@@ -1251,6 +1324,9 @@ struct PublishTask {
     header: Option<Vec<u8>>,
     /// When to listen to our own stream through our relays next (see [`canary`]).
     next_canary: Option<rt::Instant>,
+    /// Relays that cut our stream, and when: not tried again for [`CUT_AVOID`]. A payment we
+    /// owe them may still be solving; by then it's done.
+    cut: HashMap<PeerId, rt::Instant>,
 }
 
 impl PublishTask {
@@ -1275,6 +1351,12 @@ impl PublishTask {
                     }
                 }
                 Some(event) = self.events_rx.recv() => match event {
+                    // Its own word, for our debt: not held against it.
+                    LinkEvent::Cut { relay, why } => {
+                        tracing::info!(%relay, %why, "relay cut our stream");
+                        self.cut.insert(relay, rt::Instant::now());
+                        self.drop_link(relay);
+                    }
                     LinkEvent::Broken(relay) => {
                         if let Some(node) = self.node.upgrade() {
                             cut_off(&node, relay).await;
@@ -1350,6 +1432,8 @@ impl PublishTask {
         if let Ok(more) = node.replicators(&self.options).await {
             candidates.extend(more.into_iter().filter(|(r, _)| !before.contains(r)));
         }
+        self.cut.retain(|_, at| at.elapsed() < CUT_AVOID);
+        candidates.retain(|(r, _)| !self.cut.contains_key(r));
         // Relays apart from those still carrying the stream first.
         let book = lock(&node.relay_book).relays.clone();
         let held: BTreeSet<String> =
@@ -1502,7 +1586,6 @@ impl SubscribeTask {
     /// Delivers frames until the stream ends or breaks; `None` if the app stopped listening or
     /// the key is wrong.
     async fn read(&mut self, relay: PeerId, r: &mut ReadHalf<RawStream>) -> Option<Outcome> {
-        let paying = Arc::new(AtomicBool::new(false));
         loop {
             let (kind, payload) = match read_msg(r).await {
                 Ok(Some(msg)) => msg,
@@ -1529,7 +1612,7 @@ impl SubscribeTask {
                         return None;
                     }
                 },
-                PAY => pay(&self.node, relay, &paying, &payload),
+                PAY => pay(&self.node, relay, &payload),
                 END => return Some(Outcome::Ended),
                 _ => return Some(Outcome::Broken),
             }
@@ -1576,20 +1659,56 @@ mod tests {
     }
 
     #[test]
+    fn rooms_move_through_their_phases_in_one_place() {
+        let pause = || std::thread::sleep(Duration::from_millis(2));
+        let limits = ReplicateLimits { grace: Duration::ZERO, unpaid_grace: Duration::ZERO, ..ReplicateLimits::default() };
+        let mut hub = Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) };
+        let (id, publisher) = ([2; 16], PeerId::random());
+        let (out, mut to_publisher) = mpsc::unbounded_channel();
+        assert_eq!(hub.open(id, publisher, &out, Opening::Create), Ok(0));
+        assert_eq!(to_publisher.try_recv().unwrap().0, OK);
+        assert_eq!(hub.open(id, PeerId::random(), &out, Opening::Create), Err("taken"), "someone else's room");
+        assert_eq!(hub.open(id, publisher, &out, Opening::Mirror), Err("taken"), "a mirror never takes a room over");
+        let queue = Arc::new(Queue { peer: PeerId::random(), v2: true, state: Mutex::default(), notify: Notify::new() });
+        hub.rooms.get_mut(&id).unwrap().subscribers.push(queue.clone());
+
+        assert_eq!(hub.frame(&id, 0, DATA, vec![1], Credit::Ok), Verdict::Forwarded);
+        assert_eq!(hub.frame(&id, 0, DATA, vec![2], Credit::Out), Verdict::Dropped, "out of credit: dropped at first");
+        assert!(matches!(hub.rooms[&id].phase, Phase::Unpaid { .. }));
+        assert_eq!(hub.frame(&id, 0, DATA, vec![3], Credit::Low), Verdict::Forwarded, "paid: live again");
+        assert_eq!(hub.rooms[&id].phase, Phase::Live);
+
+        hub.publisher_left(&id, 0, true);
+        assert!(matches!(hub.rooms[&id].phase, Phase::Away { .. }));
+        // The publisher comes back: a new generation, and the old one's frames stop.
+        assert_eq!(hub.open(id, publisher, &out, Opening::Create), Ok(1));
+        assert_eq!(hub.frame(&id, 0, DATA, vec![4], Credit::Ok), Verdict::Stop);
+        assert_eq!(hub.rooms[&id].phase, Phase::Live);
+
+        while to_publisher.try_recv().is_ok() {}
+        assert_eq!(hub.frame(&id, 1, DATA, vec![5], Credit::Out), Verdict::Dropped);
+        pause();
+        assert_eq!(hub.frame(&id, 1, DATA, vec![6], Credit::Out), Verdict::Cut, "out of credit past the grace");
+        assert_eq!(to_publisher.try_recv().unwrap(), (ERROR, b"unpaid".to_vec()));
+        assert!(!hub.rooms.contains_key(&id));
+        let state = lock_queue(&queue);
+        assert!(state.broken && !state.ended, "subscribers look elsewhere instead of hearing END");
+        drop(state);
+
+        // A room whose publisher broke away ends after `grace`.
+        assert_eq!(hub.open(id, publisher, &out, Opening::Create), Ok(0));
+        hub.publisher_left(&id, 0, true);
+        pause();
+        assert_eq!(hub.expired(), vec![id]);
+    }
+
+    #[test]
     fn full_queues_drop_their_oldest_frames() {
         let limits = ReplicateLimits { queue_frames: 3, max_queued: 1000, ..ReplicateLimits::default() };
         let mut hub = Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) };
         let queue = Arc::new(Queue { peer: PeerId::random(), v2: true, state: Mutex::default(), notify: Notify::new() });
         let id = [1; 16];
-        let room = Room {
-            publisher: PeerId::random(),
-            generation: 0,
-            last_frame: rt::Instant::now(),
-            gone: None,
-            subscribers: vec![queue.clone()],
-            to_publisher: mpsc::unbounded_channel().0,
-            header: None,
-        };
+        let room = Room { subscribers: vec![queue.clone()], ..Room::new(PeerId::random(), mpsc::unbounded_channel().0) };
         hub.rooms.insert(id, room);
         for i in 0..5u8 {
             hub.push(&id, DATA, vec![i; 100].into());
