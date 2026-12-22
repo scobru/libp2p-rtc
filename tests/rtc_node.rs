@@ -293,6 +293,72 @@ async fn apps_talk_through_two_nodes_and_admin_turns_on_relaying() {
     assert_eq!(file["is-relay"], true);
 }
 
+/// Waits for `n` frames of send credit on `ch`, however the node batches them.
+async fn credits(client: &mut Client, ch: u64, n: u64) {
+    let mut got = 0;
+    while got < n {
+        got += client.event("credit", Some(ch)).await["messages"].as_u64().unwrap();
+    }
+    assert_eq!(got, n);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receive_credit_makes_the_peer_wait_for_a_slow_client() {
+    let (a, b) = (NodeProc::start("credit-a"), NodeProc::start("credit-b"));
+    let (mut wa, mut wb) = (Client::new(a.ws, "").await, Client::new(b.ws, "").await);
+    let a_hello = wa.request(json!({ "op": "hello", "version": 1 })).await;
+    let b_hello = wb.request(json!({ "op": "hello", "version": 1, "recvCredit": true })).await;
+    assert_eq!((&a_hello["limits"]["recvCredit"], &b_hello["limits"]["recvCredit"]), (&Value::Null, &json!(true)));
+    wb.request(json!({ "op": "register", "protocol": ECHO })).await;
+    let opened = wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hello["hint"] })).await;
+    let ch_a = opened["ch"].as_u64().unwrap();
+    let ch_b = wb.event("incoming", None).await["ch"].as_u64().unwrap();
+    // Credit only comes back: a fresh channel has its whole window. A's session never asked.
+    assert_eq!(wb.try_request(json!({ "op": "credit", "ch": ch_b, "messages": 1 })).await["err"]["code"], "bad_request");
+    assert_eq!(wa.try_request(json!({ "op": "credit", "ch": ch_a, "messages": 1 })).await["err"]["code"], "bad_request");
+
+    // A sends three windows. B's client gets the first; the second waits unread in the channel's
+    // window, so the third never enters it and its credit doesn't come back.
+    credits(&mut wa, ch_a, 16).await;
+    for i in 0..48u8 {
+        if i > 0 && i % 16 == 0 {
+            credits(&mut wa, ch_a, 16).await;
+        }
+        wa.send(ch_a, &[i]).await;
+    }
+    for i in 0..16u8 {
+        assert_eq!(wb.data(ch_b).await, [i]);
+    }
+    let quiet = Duration::from_millis(500);
+    while let Ok(message) = timeout(quiet, wb.ws.next()).await {
+        assert!(!matches!(message, Some(Ok(Message::Binary(_)))), "a frame without receive credit");
+    }
+    while let Ok(message) = timeout(quiet, wa.ws.next()).await {
+        let text = message.unwrap().unwrap().into_text().unwrap();
+        assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["ev"], "credit", "credit for a message the peer has no room for");
+    }
+
+    // /admin/flow shows where it waits: A's window is full; B holds a window its client hasn't read.
+    let channel = |flow: &Value| flow["channels"].as_array().unwrap().iter().find(|c| c["protocol"] == ECHO).cloned().unwrap();
+    let (_, flow_a) = http(a.ws, "GET", "/admin/flow", None).await;
+    let (_, flow_b) = http(b.ws, "GET", "/admin/flow", None).await;
+    let (ca, cb) = (channel(&flow_a), channel(&flow_b));
+    assert_eq!((&ca["unacked"], &ca["opener"], &ca["state"]), (&json!(16), &json!(true), &json!("open")), "{flow_a}");
+    assert_eq!((&cb["unread"], &cb["unread_bytes"], &cb["unacked"]), (&json!(16), &json!(16), &json!(0)), "{flow_b}");
+    assert_eq!(flow_b["sessions"][0]["recvCredit"], true);
+    assert_eq!(flow_a["sessions"][0]["recvCredit"], false);
+    assert_eq!(flow_a["replicate"]["streams"], json!([]), "a node that may relay has the queues, empty");
+
+    // B's client returns credit as it reads, and everything moves again.
+    for window in 1..3u8 {
+        wb.request(json!({ "op": "credit", "ch": ch_b, "messages": 16 })).await;
+        for i in 0..16 {
+            assert_eq!(wb.data(ch_b).await, [window * 16 + i]);
+        }
+    }
+    credits(&mut wa, ch_a, 16).await;
+}
+
 fn hint_addrs(hint: &Value) -> Vec<String> {
     let (_, addrs) = libp2p_rtc::decode_hint(hint.as_str().unwrap()).unwrap();
     addrs.iter().map(ToString::to_string).collect()
@@ -647,8 +713,77 @@ async fn apps_publish_a_stream_that_a_relay_copies_to_subscribers() {
     for i in 0..5u8 {
         assert_eq!(ws.data(ch_s).await, vec![i; 100]);
     }
+    // The relay's /admin/flow shows the stream, its subscriber, and queues within their limits.
+    let (_, flow) = http(relay.ws, "GET", "/admin/flow", None).await;
+    let replicate = &flow["replicate"];
+    assert_eq!((&replicate["max_queued"], &replicate["queue_frames"]), (&json!(64 * 1024 * 1024), &json!(32)), "{flow}");
+    let stream = &replicate["streams"][0];
+    assert_eq!((&stream["phase"], &stream["subscribers"][0]["peer"]), (&json!("live"), &listener_id), "{flow}");
+    assert!(stream["subscribers"][0]["frames"].as_u64().unwrap() <= 32);
     wp.request(json!({ "op": "close", "ch": ch_p })).await;
     assert_eq!(wp.event("closed", Some(ch_p)).await["error"], Value::Null);
     ws.event("eof", Some(ch_s)).await;
     assert_eq!(ws.event("closed", Some(ch_s)).await["error"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_flood_topics_sign_and_v3_keeps_them_to_their_prefixes() {
+    let (a, b) = (NodeProc::start("topic-a"), NodeProc::start("topic-b"));
+    let (mut wa, mut wb) = (Client::new(a.ws, "").await, Client::new(b.ws, "").await);
+    wa.request(json!({ "op": "hello", "version": 1 })).await;
+    let b_hello = wb.request(json!({ "op": "hello", "version": 1 })).await;
+    // A channel connects the nodes; gossipsub runs over that connection.
+    wb.request(json!({ "op": "register", "protocol": ECHO })).await;
+    wa.request(json!({ "op": "open", "peer": b_hello["peerId"], "protocol": ECHO, "hint": b_hello["hint"] })).await;
+    wb.request(json!({ "op": "topic_subscribe", "topic": "/test/search/1" })).await;
+    wa.request(json!({ "op": "topic_subscribe", "topic": "/test/search/1" })).await;
+
+    let heard = timeout(T, async {
+        loop {
+            wa.request(json!({ "op": "topic_publish", "topic": "/test/search/1", "data": data_encoding::BASE64.encode(b"hi") })).await;
+            let wait = timeout(Duration::from_millis(500), wb.event("topic", None));
+            if let Ok(ev) = wait.await {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("B never heard A");
+    assert_eq!(heard["topic"], "/test/search/1");
+    assert_eq!(data_encoding::BASE64.decode(heard["data"].as_str().unwrap().as_bytes()).unwrap(), b"hi");
+    let bad = wa.try_request(json!({ "op": "topic_publish", "topic": "nope", "data": "" })).await;
+    assert_eq!(bad["err"]["code"], "bad_request");
+    wb.request(json!({ "op": "topic_unsubscribe", "topic": "/test/search/1" })).await;
+    assert_eq!(wb.try_request(json!({ "op": "topic_unsubscribe", "topic": "/test/search/1" })).await["err"]["code"], "not_subscribed");
+
+    // v3: topics outside the grant's prefixes are forbidden.
+    let mut app = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = json!({ "op": "hello", "version": 3, "regular": { "tor": false }, "app": "Topics",
+                        "scopes": { "protocols": ["/test/"], "status": false, "topics": ["/test/"] } });
+    let challenge = app.request(hello).await["challenge"].clone();
+    let (_, _, page) = browser(a.ws, "GET", &challenge["ui"].as_str().unwrap().split_once(&a.ws.to_string()).unwrap().1.to_owned(), None).await;
+    assert!(page.contains("messages on topics <code>/test/</code>"), "{page}");
+    decide(a.ws, &challenge["ui"], "approve").await;
+    assert_eq!(app.event("auth", None).await["granted"], true);
+    app.request(json!({ "op": "topic_subscribe", "topic": "/test/x/1" })).await;
+    assert_eq!(app.try_request(json!({ "op": "topic_subscribe", "topic": "/other/1" })).await["err"]["code"], "forbidden");
+    assert_eq!(app.try_request(json!({ "op": "topic_publish", "topic": "/other/1", "data": "" })).await["err"]["code"], "forbidden");
+    assert_eq!(app.try_request(json!({ "op": "sign", "domain": "/test/x", "data": "" })).await["err"]["code"], "forbidden", "no sign scope");
+
+    // Signatures: by the node's key, checkable by anyone against its id, for their domain only.
+    let data = data_encoding::BASE64.encode(b"entry");
+    let signed = wa.request(json!({ "op": "sign", "domain": "/test/dir/1", "data": data })).await;
+    let peer = signed["peerId"].clone();
+    let check = |domain: &str| json!({ "op": "verify", "peer": peer, "domain": domain, "data": data, "signature": signed["signature"] });
+    assert_eq!(wb.request(check("/test/dir/1")).await["valid"], true);
+    assert_eq!(wb.request(check("/test/other/1")).await["valid"], false);
+    assert_eq!(wa.try_request(json!({ "op": "sign", "domain": "nope", "data": data })).await["err"]["code"], "bad_request");
+    let mut signer = v3_client(a.ws, Some(APP_ORIGIN)).await;
+    let hello = json!({ "op": "hello", "version": 3, "regular": { "tor": false }, "app": "Signer",
+                        "scopes": { "protocols": [], "status": false, "sign": ["/test/"] } });
+    let challenge = signer.request(hello).await["challenge"].clone();
+    decide(a.ws, &challenge["ui"], "approve").await;
+    assert_eq!(signer.event("auth", None).await["granted"], true);
+    signer.request(json!({ "op": "sign", "domain": "/test/dir/1", "data": data })).await;
+    assert_eq!(signer.try_request(json!({ "op": "sign", "domain": "/other/1", "data": data })).await["err"]["code"], "forbidden");
 }

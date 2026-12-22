@@ -7,12 +7,18 @@ description = "WebRTC-like peer links on rust-libp2p: hole punching, metered rel
 repository = "https://github.com/free-network/libp2p-rtc"
 
 [workspace]
-members = [".", "web", "collector"]
+members = [".", "web", "collector", "chaos"]
 exclude = ["vendor"]
 
 # Streams on a chosen connection, inbound streams with their connection (vendor/libp2p-stream/PATCHED.md).
 [patch.crates-io]
 libp2p-stream = { path = "vendor/libp2p-stream" }
+# Streams dropped unclosed are reset, as on yamux (vendor/libp2p-quic/PATCHED.md).
+libp2p-quic = { path = "vendor/libp2p-quic" }
+# A reset stream reads as an error, not a clean end (vendor/yamux/PATCHED.md).
+yamux = { path = "vendor/yamux" }
+# The relay server reports the bytes its circuits carry (vendor/libp2p-relay/PATCHED.md).
+libp2p-relay = { path = "vendor/libp2p-relay" }
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"], optional = true }
@@ -80,6 +86,7 @@ js-sys = "0.3"
 wasm-bindgen = "=0.2.108"
 
 [dev-dependencies]
+ed25519-dalek = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-tungstenite = "0.30"
 

@@ -66,7 +66,7 @@ back in any order. `hello` must be the first request; anything sent before it is
 
 | op | params | ok |
 |---|---|---|
-| `hello` | `version: 1` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes}` |
+| `hello` | `version: 1`, `recvCredit?` | `peerId`, `hint`, `limits: {maxMessage, window, windowBytes, recvCredit?}` |
 | `get_node_hint` | | `hint` |
 | `register` | `protocol`, `framing?`, `purpose?` | `{}` |
 | `unregister` | `protocol` | `{}` |
@@ -74,8 +74,14 @@ back in any order. `hello` must be the first request; anything sent before it is
 | `publish` | `relays?`, `via?`, `mirrors?` | `ch`, `ticket`: a live stream, send-only (see *Replicator streams*) |
 | `subscribe` | `ticket` | `ch`: a live stream, receive-only |
 | `set_header` | `ch`, `header` (base64) | `{}`: the publication's header (see *Replicator streams*) |
+| `credit` | `ch`, `messages` | `{}`: we've read this many frames of `ch` and take as many more (`recvCredit` sessions, see *Flow control*) |
 | `close` | `ch` | `{}`: half-close, we send nothing more |
 | `reset` | `ch` | `{}`: abort both directions |
+| `topic_subscribe` | `topic` | `{}`: `topic` events for the app topic `topic` from now on (again: no-op) |
+| `topic_unsubscribe` | `topic` | `{}` |
+| `topic_publish` | `topic`, `data` (base64), `as?` | `{}`: floods `data` to the topic's subscribers (see *App topics*) |
+| `sign` | `domain`, `data` (base64), `as?` | `signature` (base64), `peerId`: the node's app signature (see *App signatures*) |
+| `verify` | `peer`, `domain`, `data`, `signature` (base64) | `valid`: whether it is `peer`'s app signature |
 | `status` | | the node's `Status` (connections, reservations, traffic, relays) |
 | `graph` | | `svg`: the connection graph as a standalone SVG document |
 
@@ -113,6 +119,7 @@ reply, or after its `incoming` event for inbound channels.
 {"ev":"closed","ch":9,"error":null}   // finished: id is free. error: null or {code, message}
 {"ev":"hint","hint":"rtc1.…"}         // our addresses changed: publish the new hint
 {"ev":"ticket","ch":3,"ticket":"rts1.…"} // a published stream moved relays: share the new ticket
+{"ev":"topic","topic":"/app/search/1","from":"12D3…","data":"…"} // heard on a subscribed app topic (data base64; v2+ adds "as")
 {"ev":"subscribed","ch":3,"peer":"12D3…"}   // a peer subscribed to our published stream
 {"ev":"unsubscribed","ch":3,"peer":"12D3…"} // and stopped
 {"ev":"header","ch":5}                // the next binary frame on ch 5 is the publisher's header
@@ -125,6 +132,63 @@ reply, or after its `incoming` event for inbound channels.
 reachability, relay announced) and go to every session. They're informational: an app doesn't
 have to act on them.
 
+### App topics
+
+Small messages flooded to every node subscribed to a topic, over the gossipsub mesh: for
+queries that should reach many peers, such as a file search, whose answers then come back on
+channels. A topic name starts with `/` (at most 256 characters); the node keeps app topics apart
+from its own. Messages are at most 60 KiB (`publish_failed` beyond), arrive at most once, may be
+lost, and are never stored: a subscriber hears only what is published while it is subscribed.
+Only subscribed nodes forward a topic. Behind NAT, a node asks the relays it holds reservations
+on to carry its topics (`/libp2p-rtc/topic-relay/1`, below), so subscribers reach each other
+through relays that don't use the topic themselves; publicly reachable subscribers find each
+other the same way relays do.
+`from` is who gossipsub says published it. Nodes accept unsigned (floodsub) messages too,
+so it is a claim: sign payloads that need an author. Our own messages don't come back to us.
+A subscription's queue holds 256 messages; while the client reads slower, newer ones are dropped.
+
+### App signatures
+
+`sign` signs with the node's identity key (that of `as`), so peers can check that data comes
+from that `PeerId`: an app publishing a directory entry for its node, say. What is signed is
+never only the app's data:
+
+```
+"libp2p-rtc app signature\0" || u32be(len(domain)) || domain || data
+```
+
+`domain` starts with `/` (at most 256 characters) and names what is signed, e.g.
+`/freeseek/directory/1`. The fixed prefix keeps app signatures apart from everything the node
+signs itself (peer records, relay announcements, flags, receipts), and the domain keeps apps
+apart from each other, which is what `scopes.sign` grants. Ed25519 `PeerId`s carry their public
+key, so a verifier without libp2p takes the key from the id and checks the ed25519 signature over
+the bytes above; `verify` does it for clients without ed25519. Rust: `Node::sign`,
+`libp2p_rtc::sign::{message, verify}`.
+
+### Topic relaying
+
+`/libp2p-rtc/topic-relay/1` (request-response, CBOR), from a node to each relay it holds a
+reservation on, whenever its app topics change and every 30 s:
+
+- request `{topics: [name, …]}`: every app topic it wants carried (at most 16), replacing what it
+  asked before; `[]` for none. A relay forgets a peer's topics 95 s after it last asked, or when
+  it disconnects.
+- response `"Joined"`, `{"Pay": {"owed": n}}` (carried, but the peer is past its free allowance:
+  it should buy at least `n` bytes of credit with a metering challenge), or `{"Refused": why}`
+  (not relaying, over 16 topics, or 1024 topics carried in all).
+
+The relay subscribes to the topics on gossipsub, and provides each in the DHT under the key
+`/libp2p-rtc/topic-providers<topic>` (re-provided every 5 min). Relaying nodes look up the other
+providers of their topics, and again every 30 s while a topic has fewer than 3 relays in its
+mesh, and dial up to 3: a topic's relays connect, and its messages cross between them. DHT
+servers store provider records for such keys only.
+
+Carrying costs what relaying does: for a message on a topic the relay carries but none of its
+own apps uses, the peer that handed it over pays the message's size times the mesh peers the
+relay forwards it to, in the same ledger as circuits. Messages from announced relays are free
+(they were charged where they entered), and so is a relay's own topics' traffic. A peer a whole
+allowance past its credit is ignored by the relay's gossipsub (all topics) until it pays.
+
 ### Flow control
 
 - **Live channels** take every frame at once: credit comes back as soon as the node has it.
@@ -134,9 +198,20 @@ have to act on them.
   unread, though a larger message goes alone. Sending a frame without credit is a protocol error,
   and the node closes the session. A channel holds at most `window` frames from the client
   plus `window` unacknowledged messages.
-- **Node → client: no credit.** The node writes as fast as the client reads. A slow client stalls
+- **Node → client: no credit** by default. The node writes as fast as the client reads. A slow client stalls
   the WebSocket, the node stops reading streams, and libp2p's flow control pushes back on the
-  peers.
+  peers. That stalls every channel of the session, and never happens for a browser, which reads
+  its WebSocket however slow the page is: for those, receive credit.
+- **Node → client: receive credit**, for sessions whose `hello` (any version) says
+  `recvCredit: true`; the reply's `limits.recvCredit` is then `true` (older nodes leave it out and
+  send without credit). Each channel starts with `window` frames of receive credit, and each
+  binary frame the node sends on it takes one. The client returns credit with `credit` as its
+  app reads the frames, and never holds more than `window` (`bad_request` otherwise). Without
+  credit the node doesn't read the channel, so nothing is acknowledged and the peer's sends
+  wait; a `raw` stream isn't read, and libp2p's flow control stops the peer. Events (`gap`, `eof`
+  and the rest) take no credit, subscriptions have none (their relay drops frames for whoever is
+  behind), and what a channel still held when it was aborted comes without credit, before its
+  `closed`.
 
 ### Errors
 
@@ -219,7 +294,9 @@ Version 3 is version 2 with permissions: the node decides what each app may do, 
 
 - **`scopes.protocols`**: protocol prefixes the app may `register` and `open`, e.g. `"/spore/"`.
   **`scopes.status`**: whether it may use `status` and `graph` and gets `node` events (they show
-  who the node talks to). Anything else fails with `forbidden`.
+  who the node talks to). **`scopes.topics`** (optional): app topic prefixes it may
+  `topic_subscribe` and `topic_publish`, e.g. `"/spore/"`. **`scopes.sign`** (optional): signature
+  domain prefixes it may `sign` under. Anything else fails with `forbidden`.
 - **`auth.token`**: a grant's token from an earlier approval, or the node's `--token`, which grants
   everything (for apps that start their own node). A grant's token only counts with the same
   `Origin` it was approved for (none, for native programs). `?token=` on the URL is the same as
@@ -314,7 +391,9 @@ for it.
 - **If a relay goes away,** the node moves the stream to another relay and sends a `ticket`
   event; share the new ticket. If the relay comes back within 30 s, the node takes its stream
   over again there, and subscribers see only a `gap`.
-- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
+- **`subscribe`** starts on a random relay of the ticket's, so subscribers spread over them. A
+  node that is one of them listens through the others, and fails with `replicate_failed` if it
+  is the only one. It fails with `bad_ticket` or `replicate_failed` (e.g. `unknown`: no relay in the
   ticket has the stream). Frames arrive as binary messages, losses as `gap` events, the end as
   `eof` then `closed`. If the relay connection breaks, the node subscribes again on the
   ticket's relays for a minute before the channel closes with `replicate_failed`. Sending on a
@@ -339,7 +418,7 @@ len` (big-endian) and `len` bytes, at most 64 KiB. Kinds:
 | 7 | `PAY` | relay | credit is running out: buy some (`/libp2p-rtc/metering/1`). `u64` BE: what the peer owes beyond what it gave (empty from older relays). Sent again every 10 s while credit stays short |
 | 8 | `JOINED` | relay | to the publisher: a subscriber's PeerId (bytes). Also, for each current subscriber, after a `CREATE` that takes the stream over again |
 | 9 | `LEFT` | relay | to the publisher: that subscription ended |
-| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes |
+| 10 | `HEADER` | publisher, relay | (`/2` only) a sealed header: the relay keeps the latest, sends it to each new subscriber right after `OK`, and to current ones when it changes. One it can't send for want of credit goes before the subscriber's next frame: none goes before it |
 | 11 | `MIRROR` | publisher | (`/2` only, first message) `id ‖ (u16 len ‖ multiaddr)…`: subscribe to stream `id` on the relay at those addresses and copy it. `OK`, or `ERROR` `taken`, `full` or `upstream` |
 
 - **Versions:** relays serve `/1` and `/2`; publishers and subscribers try `/2` first. `/2` adds
@@ -390,9 +469,9 @@ reaches onion-only peers. Native nodes dial onion addresses themselves.
   and `max_circuit_duration`.
   The relay admits a pipe as it admits a circuit: while relaying, and while the client's balance
   plus the free allowance is positive. Pipes count toward its load.
-- **Billing:** what the client sends counts as it does on a circuit (its receipts). What the
-  relay pipes back counts too. The relay counts those bytes itself, since the onion peer can't
-  pay, and the client counts the same bytes as it reads them. Both sides keep them in the
+- **Billing:** the relay counts the bytes itself, both ways, as on a circuit. What the client
+  sends it pays for; what the relay pipes back it pays for too, since the onion peer can't, and
+  the client counts the same bytes as it reads them. Both sides keep them in the
   ledger (`piped_for_them` and `piped_for_us` in `ledger.json`), so a client pays them off with
   proof-of-work like any other debt.
 - **Privacy:** the relay connects to the onion address over Tor, on circuits of its own, so
@@ -403,21 +482,32 @@ reaches onion-only peers. Native nodes dial onion addresses themselves.
 
 ### `raw`
 
-The libp2p stream's bytes, unchanged. Half-close is the stream's half-close.
+The libp2p stream's bytes, unchanged. Half-close is the stream's half-close. A stream cut off
+before it was closed (`reset`, or its session ended) is reset, and its peer reads an error (`closed`
+with `io`), never a clean end of what arrived: on QUIC and on yamux alike (`vendor/libp2p-quic`,
+`vendor/yamux`).
 
 ### `messages`
+
+There are two versions, told apart before the first frame. A message channel on protocol `P` is
+also offered as `P+rtc/2`: an opener proposes `P+rtc/2` first and `P` second, and an acceptor
+accepts both, so two current nodes speak v2 and a node that knows only `P` speaks v1. v2 differs
+from v1 in three ways, marked *v2* below: KEEPALIVE, frame types a node doesn't know are skipped
+(not an error), and a resume is always RESUME. Later additions take new frame types within v2.
 
 The stream carries frames of the form `u8 type | u32 BE length | body`:
 
 | type | body |
 |---|---|
-| `0` HELLO | `[u8; 16] channel id | u64 BE frames received` |
+| `0` HELLO | `[u8; 16] channel id | u64 BE frames read` |
 | `1` DATA | one message, at most 16 MiB |
 | `2` ACK | `u64 BE` count of frames the receiving app has read |
 | `3` FIN | empty: the sender sends no more DATA on this channel |
 | `4` RESET | empty: abort the channel |
 | `5` SKIP | `u64 BE`: the sender dropped this many messages here (live). Counts as one frame |
 | `6` GOAWAY | `u8`: 1 if the sender's node is restarting, 0 if it's shutting down. The channel ends |
+| `7` RESUME | as HELLO: the opener's first frame on a new stream for a channel it has (see *Resumption*) |
+| `8` KEEPALIVE | *v2*, empty: the sender is still there |
 
 - Both sides send HELLO first. The opener picks a random channel id and starts its count at 0.
   An acceptor answers RESET if the protocol isn't accepted any more.
@@ -427,7 +517,10 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
   (16) unacknowledged DATA frames holding at most `windowBytes` (4 MiB); a larger message goes
   out alone.
 - The receiver acknowledges frames once its app has *read* them, not on arrival. That way the
-  sender's window also bounds what waits unread at the receiver. It sends ACK at least every
+  sender's window also bounds what waits unread at the receiver. The receiver holds the sender
+  to it: DATA more than 33 frames (`window` DATA, a SKIP before each, FIN) or 16 MiB past what
+  it has acknowledged (or, on a new stream, said it received) is answered with RESET, and the
+  channel ends with `protocol_error`. It sends ACK at least every
   `window / 2` frames or `windowBytes / 2` bytes read, and as soon as its app has read everything that arrived.
 - The channel ends cleanly once both sides have sent FIN and had it acknowledged, and have
   acknowledged the other's FIN. Each side then closes its half of the stream.
@@ -437,6 +530,10 @@ The stream carries frames of the form `u8 type | u32 BE length | body`:
 - A node that shuts down or restarts sends GOAWAY on every channel first, so its peers don't
   wait for a resumption that can't come. Older nodes don't know the frame and see a broken
   stream instead.
+- *v2*: each side sends KEEPALIVE every 5 s, and a side that has received nothing at all on the
+  stream for 30 s (not a byte: a large message coming slowly counts) treats the stream as broken
+  and resumes. That is how a channel finds a dead stream on a connection that looks alive.
+- *v2*: a frame of a type above 8 is skipped. In v1 any unknown type is an error.
 
 ### Resumption
 
@@ -444,18 +541,40 @@ When the stream breaks (connection lost, or the relayed connection is closed aft
 punching), both sides keep the channel state for 60 s and tell their sessions `stalled`.
 
 1. Each side reconnects to the other: on addresses it knows, then through discovery.
-2. Only the side that originally opened the channel opens a new stream. Its HELLO carries the same
-   channel id and its count of frames received.
+2. Only the side that originally opened the channel opens a new stream. It starts with RESUME
+   (not HELLO), which carries the same channel id and its count of frames its app has read (as an
+   ACK would), not of frames received.
 3. The acceptor matches the id (and the peer), replies with its own HELLO, and both sides resend
-   every frame after the other's count. Sessions are told `resumed`.
-4. A HELLO with an unknown id and a non-zero count is answered with RESET, and the channel closes
-   with `reset`. This happens when the peer restarted or the channel already ended there.
-5. After 60 s without resuming, the channel closes with `resume_timeout`.
+   every frame after the other's count. Sessions are told `resumed`. Frames a side received but
+   its app hasn't read yet come again; it drops those copies. So a HELLO, like an ACK, gives the
+   sender credit only for what was read, and however often a channel resumes, a reader holds at
+   most a window. (Nodes from before this counted frames received, which let the sender send
+   another window with each resume; their HELLO still works with these, both ways.)
+4. A RESUME with an unknown id is answered with RESET, and the channel closes with `reset`. This
+   happens when the peer restarted or the channel already ended there. RESUME never opens a
+   channel: a HELLO with count 0 does, and that is also what an opener that has read nothing
+   would resume with.
+5. Compatibility with nodes from before RESUME, which speak v1: they can't decode it and drop the
+   stream, so a v1 opener whose RESUME gets no answer (the stream ends or errors, other than by
+   timing out) resumes with HELLO for the rest of that resume. In v2 the peer is known to take
+   RESUME, and an unanswered one is simply tried again. They resume with HELLO themselves, which an
+   acceptor takes for a known id; for an unknown one it answers RESET to a non-zero count, and,
+   to a count of 0, it also answers RESET if the id is one of the last 4096 channels that ended on
+   it, rather than starting a new channel mid-stream. In v2 a HELLO only ever opens a channel.
+6. After 60 s without resuming, the channel closes with `resume_timeout`.
 
-yamux doesn't wake the streams of a connection the local node closed itself, which is what
-happens to the relayed connection after a hole punch. So whenever a connection to a peer closes,
-each channel to that peer writes a repeated ACK. On a dead stream that write fails, and the
-channel stalls right away.
+KEEPALIVE (v2) is what guarantees a dead stream is found. What follows finds most of them
+sooner, and is all v1 channels have. yamux doesn't wake the streams of a connection the local
+node closed itself, which is what
+happens to the relayed connection after a hole punch, and a write to such a stream can hang
+rather than fail. So a channel knows the connection its stream is on, and stalls as soon as that
+connection closes. When another connection to the same peer closes, it writes a repeated ACK,
+which fails on a dead stream; it also writes one as soon as it has a stream (opened or resumed),
+so a connection that closed before it was listening is caught too. A connection that goes quiet
+without closing (a peer gone behind Tor, a path silently dropped) is closed after 3 pings in a row
+fail (15 s apart, 20 s timeout), so its channels stall too. Its channels stall at once: libp2p's
+close can wait forever to flush to the dead path, so from then on the node no longer counts the
+connection, and new streams and dials ignore it.
 
 ## Node behaviour
 
@@ -611,7 +730,9 @@ three ways:
 To connect to a peer, the node tries the hint's addresses and those it already knows (including
 the DHT routing table). If that fails, it takes the cached flooded record or looks the peer up in
 the DHT, and dials what it finds. Relay circuits are dialled first, then public, private and
-loopback addresses; DCUtR upgrades a relayed connection to a direct one.
+loopback addresses; DCUtR upgrades a relayed connection to a direct one. Loopback and link-local
+addresses are left out when the peer has a public or private one: they'd reach a node on our own
+host (often on the same port, 4001), whose wrong peer id fails the whole dial.
 
 **Peer exchange** is a libp2p request-response protocol with CBOR bodies. The request is `null`.
 Nodes looking for mesh peers ask once per connection, on `/2` if the peer speaks it; every node
@@ -666,6 +787,24 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
 - `GET /admin/graph.svg` is the connection graph (the `graph` op's SVG), with reserved slots,
   credit and traffic. `GET /admin/graph` is a page that polls it; with an admin token, open it as
   `/admin/graph?token=<admin-token>`.
+- `GET /admin/flow` is flow control right now, cheap enough to poll every few seconds:
+  - `channels`: every open message channel of the node, each `{peer, protocol, opener, state,
+    unacked, unacked_bytes, latest_queued, unread, unread_bytes, resumes}`. `state` is `open`,
+    `stalled` (waiting to resume) or `closing`. `unacked` are messages sent (or waiting for the
+    window) that the peer's app hasn't read: at most 16, and 4 MiB in `unacked_bytes` (a larger
+    message alone). `latest_queued`: `live` messages held back while the window is full (at most
+    16). `unread`: frames received that the node's client hasn't taken; a peer can't send more
+    than 33 ahead (16 messages, a SKIP before each, FIN). `resumes`: times it moved to a new
+    stream.
+  - `replicate`: on a node that may relay with `replicate` on (it serves the streams while it relays), `{queued_bytes, max_queued,
+    queue_frames, queue_bytes, streams}`, each stream `{publisher, phase, subscribers}` (`phase`
+    `live`, `unpaid` or `away`; no stream ids), each subscriber `{peer, frames, bytes}` queued for
+    it. Otherwise (onion-only, `replicate` off, `is-relay` false, browsers) `null`.
+  - `sessions`: every WebSocket session, `{version, recvCredit, outQueued, outQueue, onion}`:
+    `outQueued` messages wait for the WebSocket, of at most `outQueue`; `onion` is a v2 session's
+    onion-only node's own `{channels, replicate}`, or `null`.
+
+  The web SDK's `flow()` returns the same `{channels, replicate}` for the browser's node.
 - `PUT /admin/trust/<id>` with `{"weight": 0..100}` trusts a peer to judge relays (0
   distrusts it), `DELETE` forgets it (`204`); saved to `trust.json` at once. Only here and in the file: no client-protocol
   request changes trust.
@@ -673,7 +812,9 @@ that, the node's own pages count as same-origin, but only when loaded from an IP
   `relays.json` at once. Blocking disconnects it.
 - `PATCH /admin/config` takes a JSON object of settings to change (`null` removes a key). They're
   validated and written to the config file, then the node restarts with them: sessions close
-  with `1012` and reconnect. The reply lists keys that flags override, since those don't change.
+  with `1012` and reconnect. The new node waits up to 10 s for listen ports the old one still
+  holds (QUIC keeps its socket while connections drain). The reply lists keys that flags
+  override, since those don't change.
 
 Example: `curl -X PATCH localhost:7700/admin/config -H 'content-type: application/json'
 -d '{"is-relay": true, "port": 4001, "external-ip": ["203.0.113.7"]}'`.

@@ -1,6 +1,6 @@
 //! Channels on app-registered protocols: message channels and raw streams. See PROTOCOL.md.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,8 +18,16 @@ use crate::{lock, Error, Meter, Node, Result, Shared, Tag, TorPolicy, WeakNode, 
 /// registered: open channels keep working after `unregister` (dropping the `Incoming*` handle).
 /// ponytail: peers then get a reset instead of "unsupported protocol"; drop the libp2p
 /// registration once no channels are left if that distinction matters.
+/// The second field: protocols whose v2 name (see [`v2_name`]) is registered too.
 #[derive(Default)]
-pub(crate) struct Protocols(HashMap<StreamProtocol, (Sink, TorPolicy)>);
+pub(crate) struct Protocols(HashMap<StreamProtocol, (Sink, TorPolicy)>, HashSet<StreamProtocol>);
+
+/// What a message channel on `protocol` is negotiated as by nodes that speak v2 of the channel
+/// protocol; older nodes know only `protocol` itself, so an opener offering both learns which
+/// one the peer speaks before the first frame.
+fn v2_name(protocol: &StreamProtocol) -> StreamProtocol {
+    StreamProtocol::try_from_owned(format!("{protocol}+rtc/2")).expect("starts with /")
+}
 
 #[derive(Clone)]
 enum Sink {
@@ -79,8 +87,17 @@ impl Node {
                     .clone()
                     .accept(protocol.clone())
                     .map_err(|_| Error::ProtocolTaken(protocol.to_string()))?;
-                crate::rt::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming));
+                crate::rt::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming, false));
             }
+        }
+        if matches!(sink, Sink::Messages(_)) && !protocols.1.contains(&protocol) {
+            let incoming = self
+                .streams
+                .clone()
+                .accept(v2_name(&protocol))
+                .map_err(|_| Error::ProtocolTaken(v2_name(&protocol).to_string()))?;
+            crate::rt::spawn(accept_loop(self.downgrade(), protocol.clone(), incoming, true));
+            protocols.1.insert(protocol.clone());
         }
         protocols.0.insert(protocol, (sink, policy));
         Ok(())
@@ -93,8 +110,8 @@ impl Node {
 
     /// [`Node::open_raw`] on a connection `policy` allows (see [`Node::connect_with`]).
     pub async fn open_raw_with(&self, peer: PeerId, protocol: &str, policy: TorPolicy) -> Result<RawStream> {
-        let stream = self.open_stream(peer, parse_protocol(protocol)?, policy).await?;
-        Ok(RawStream { peer, connection: None, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
+        let (stream, connection) = self.open_stream(peer, parse_protocol(protocol)?, policy).await?;
+        Ok(RawStream { peer, connection, stream, meter: self.meter.clone(), _tag: self.tag(peer, protocol) })
     }
 
     /// A raw stream on `protocol` on one particular connection to `peer`.
@@ -108,26 +125,38 @@ impl Node {
 
     /// With [`TorPolicy::Auto`], on any connection (dialling if there's none); otherwise on an
     /// open connection the policy allows.
-    pub(crate) async fn open_stream(&self, peer: PeerId, protocol: StreamProtocol, policy: TorPolicy) -> Result<Stream> {
+    /// A stream to `peer` on a connection `policy` allows (direct ones first), and which one:
+    /// `None` only when not connected yet (libp2p-stream connects then).
+    pub(crate) async fn open_stream(&self, peer: PeerId, protocol: StreamProtocol, policy: TorPolicy) -> Result<(Stream, Option<ConnectionId>)> {
+        self.open_stream_any(peer, vec![protocol], policy).await.map(|(stream, connection, _)| (stream, connection))
+    }
+
+    /// A stream for a message channel on `protocol`, and whether the peer speaks v2 of the
+    /// channel protocol (see [`v2_name`]).
+    async fn open_channel_stream(&self, peer: PeerId, protocol: &StreamProtocol, policy: TorPolicy) -> Result<(Stream, Option<ConnectionId>, bool)> {
+        let (stream, connection, took) = self.open_stream_any(peer, vec![v2_name(protocol), protocol.clone()], policy).await?;
+        Ok((stream, connection, took != *protocol))
+    }
+
+    /// [`Node::open_stream`] offering `protocols`, in order of preference; and the one taken.
+    async fn open_stream_any(&self, peer: PeerId, protocols: Vec<StreamProtocol>, policy: TorPolicy) -> Result<(Stream, Option<ConnectionId>, StreamProtocol)> {
         use libp2p_stream::OpenStreamError;
-        let opened = match policy {
-            TorPolicy::Auto => self.streams.clone().open_stream(peer, protocol).await,
-            _ => {
-                let Some(connection) = self.connection_for(peer, policy).await? else {
-                    return Err(Error::OpenChannel(format!("no connection to {peer} that tor policy {policy:?} allows")));
-                };
-                self.streams.clone().open_stream_on(connection, protocol).await
-            }
+        let connection = self.connection_for(peer, policy).await?;
+        let opened = match connection {
+            Some(connection) => self.streams.clone().open_stream_on_any(connection, protocols).await,
+            None if policy == TorPolicy::Auto => self.streams.clone().open_stream_any(peer, protocols).await,
+            None => return Err(Error::OpenChannel(format!("no connection to {peer} that tor policy {policy:?} allows"))),
         };
         match opened {
-            Ok(stream) => Ok(stream),
+            Ok((stream, took)) => Ok((stream, connection, took)),
             Err(OpenStreamError::UnsupportedProtocol(p)) => Err(Error::UnsupportedProtocol(p.to_string())),
             Err(e) => Err(Error::OpenChannel(e.to_string())),
         }
     }
 }
 
-async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: libp2p_stream::IncomingStreams) {
+/// `v2`: `incoming` is on the protocol's v2 name, for message channels only.
+async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: libp2p_stream::IncomingStreams, v2: bool) {
     while let Some((peer, connection, stream)) = incoming.next().await {
         let Some(node) = node.upgrade() else { return };
         let registered = lock(&node.protocols).0.get(&protocol).cloned();
@@ -142,6 +171,9 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
             Some((_, policy)) if !policy.allows(over_tor) && matches!(registered, Some((Sink::Raw(_), _))) => {
                 tracing::debug!(%peer, %protocol, ?policy, "dropping a raw stream on a connection the tor policy refuses");
             }
+            Some((Sink::Raw(_), _)) if v2 => {
+                tracing::debug!(%peer, %protocol, "dropping a message channel for a raw-stream protocol");
+            }
             // Raw streams of an app that dropped its handle are dropped (reset).
             Some((Sink::Raw(tx), _)) => {
                 let _tag = node.tag(peer, protocol.to_string());
@@ -150,7 +182,7 @@ async fn accept_loop(node: WeakNode, protocol: StreamProtocol, mut incoming: lib
             // Message channels may be resumes of open ones even after unregistering.
             Some((Sink::Messages(tx), policy)) => {
                 let tx = (!tx.is_closed()).then_some((tx, policy));
-                crate::rt::spawn(accept_channel(node, peer, connection, protocol.clone(), stream, tx));
+                crate::rt::spawn(accept_channel(node, peer, connection, protocol.clone(), stream, tx, v2));
             }
             None => tracing::debug!(%peer, %protocol, "dropping a stream for an unregistered protocol"),
         }
@@ -238,6 +270,8 @@ fn byte_permits(len: usize) -> u32 {
 }
 /// How long a channel waits to be resumed after its stream broke.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(60);
+/// How many ended channels a node remembers, to refuse resuming them (see [`Resumable`]).
+const ENDED: usize = 4096;
 /// How long the other side has to answer HELLO.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between attempts to reopen a broken channel.
@@ -246,6 +280,11 @@ const RETRY: Duration = Duration::from_secs(1);
 const LINGER: Duration = Duration::from_secs(5);
 /// How long a channel waits for the peer to take its GOAWAY before the node shuts down.
 const GOODBYE: Duration = Duration::from_secs(1);
+/// A v2 channel sends KEEPALIVE this often...
+const KEEPALIVE: Duration = Duration::from_secs(5);
+/// ...and stalls when nothing at all has come from the peer for this long: the stream is dead,
+/// however its connection looks.
+const SILENT: Duration = Duration::from_secs(30);
 
 /// Where a channel is: carrying messages, waiting to be resumed, or finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +317,8 @@ pub enum CloseReason {
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
     Hello { id: [u8; 16], received: u64 },
+    /// The opener's HELLO on a new stream for a channel it already has: never opens one.
+    Resume { id: [u8; 16], received: u64 },
     Data(Vec<u8>),
     Ack(u64),
     Fin,
@@ -286,6 +327,8 @@ enum Frame {
     Skip(u64),
     /// The sender's node is shutting down (or restarting): the channel ends.
     GoAway { restarting: bool },
+    /// v2: the sender is still there (see [`KEEPALIVE`]).
+    Keepalive,
 }
 
 impl Frame {
@@ -298,6 +341,8 @@ impl Frame {
             Frame::Reset => (4, Vec::new()),
             Frame::Skip(n) => (5, n.to_be_bytes().to_vec()),
             Frame::GoAway { restarting } => (6, vec![u8::from(*restarting)]),
+            Frame::Resume { id, received } => (7, [&id[..], &received.to_be_bytes()].concat()),
+            Frame::Keepalive => (8, Vec::new()),
         };
         let mut bytes = Vec::with_capacity(5 + body.len());
         bytes.push(kind);
@@ -317,6 +362,8 @@ impl Frame {
             (4, 0) => Frame::Reset,
             (5, 8) => Frame::Skip(u64_at(&body)),
             (6, 1) if body[0] <= 1 => Frame::GoAway { restarting: body[0] == 1 },
+            (7, 24) => Frame::Resume { id: body[..16].try_into().expect("16 bytes"), received: u64_at(&body[16..]) },
+            (8, 0) => Frame::Keepalive,
             _ => return Err(bad("malformed channel frame")),
         })
     }
@@ -331,26 +378,55 @@ async fn write_frame(write: &mut (impl AsyncWrite + Unpin), frame: &Frame, peer:
     Ok(())
 }
 
-/// The next frame, or `None` on a clean end of stream.
-async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<Option<Frame>> {
-    let mut header = [0u8; 5];
-    match read.read_exact(&mut header).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+/// The highest frame type this node knows. A v2 peer skips types above the ones it knows, so
+/// later versions can add frames without a new protocol name.
+const LAST_FRAME_TYPE: u8 = 8;
+
+/// The next frame, or `None` on a clean end of stream. `v2`: frame types we don't know are
+/// skipped (see [`LAST_FRAME_TYPE`]); in v1 they're an error.
+async fn read_frame(read: &mut (impl AsyncRead + Unpin), peer: PeerId, meter: &Shared<Meter>, v2: bool) -> std::io::Result<Option<Frame>> {
+    loop {
+        let mut header = [0u8; 5];
+        match read.read_exact(&mut header).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes")) as usize;
+        if len > MAX_MESSAGE {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large"));
+        }
+        let mut body = vec![0u8; len];
+        read.read_exact(&mut body).await?;
+        lock(meter).record_received(peer, None, 5 + len);
+        if v2 && header[0] > LAST_FRAME_TYPE {
+            continue;
+        }
+        return Frame::decode(header[0], body).map(Some);
     }
-    let len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes")) as usize;
-    if len > MAX_MESSAGE {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message too large"));
-    }
-    let mut body = vec![0u8; len];
-    read.read_exact(&mut body).await?;
-    lock(meter).record_received(peer, None, 5 + len);
-    Frame::decode(header[0], body).map(Some)
 }
 
-async fn handshake(stream: &mut Stream, peer: PeerId, meter: &Shared<Meter>) -> std::io::Result<Option<Frame>> {
-    match crate::rt::timeout(HANDSHAKE_TIMEOUT, read_frame(stream, peer, meter)).await {
+/// A stream's read side that notes when bytes last came: a large message on a slow path is
+/// progress too, long before it's a whole frame.
+struct Heard<R> {
+    read: R,
+    at: Arc<std::sync::Mutex<crate::rt::Instant>>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Heard<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.read).poll_read(cx, buf);
+        if let Poll::Ready(Ok(n)) = polled
+            && n > 0
+        {
+            *lock(&self.at) = crate::rt::Instant::now();
+        }
+        polled
+    }
+}
+
+async fn handshake(stream: &mut Stream, peer: PeerId, meter: &Shared<Meter>, v2: bool) -> std::io::Result<Option<Frame>> {
+    match crate::rt::timeout(HANDSHAKE_TIMEOUT, read_frame(stream, peer, meter, v2)).await {
         Ok(frame) => frame,
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no HELLO from the peer")),
     }
@@ -365,20 +441,35 @@ fn random_id() -> [u8; 16] {
 /// A stream handed to a channel's driver: a fresh one, or the peer resuming it.
 struct Attach {
     stream: Stream,
+    /// The connection it's on, if known: when that closes, the stream is dead.
+    connection: Option<ConnectionId>,
     /// What the peer has received: we resend everything after it.
     peer_received: u64,
     /// The acceptor answers the opener's HELLO; the opener has already exchanged them.
     say_hello: bool,
+    /// What the opener's HELLO told the peer we have (unused when we say hello now).
+    told: u64,
+    /// Negotiated as v2 of the channel protocol (see [`v2_name`]).
+    v2: bool,
 }
+
+/// A channel's peer, tor policy, where its resumes go, and its gauges.
+type Registered = (PeerId, TorPolicy, mpsc::Sender<Attach>, Arc<Gauges>);
 
 /// Channels that can be resumed, by id, and addresses we know for peers.
 pub(crate) struct Resumable {
-    channels: HashMap<[u8; 16], (PeerId, TorPolicy, mpsc::Sender<Attach>)>,
+    channels: HashMap<[u8; 16], Registered>,
+    /// Channels that ended here, newest last. An opener that has read nothing resumes with the
+    /// HELLO that opens a channel, so this is how it's told apart once the channel is gone.
+    /// ponytail: the last ENDED ids only; a node that ends more channels than that while a peer
+    /// is still catching up forgets them (a node restart forgets them all).
+    ended: VecDeque<[u8; 16]>,
     /// ponytail: grows with every peer dialled; prune if a node dials many short-lived peers.
     pub(crate) addrs: HashMap<PeerId, Vec<Multiaddr>>,
-    /// Peers that lost a connection. yamux doesn't wake streams of a connection we closed
-    /// ourselves (e.g. the relayed one after hole punching), so channels probe theirs.
-    pub(crate) closed: broadcast::Sender<PeerId>,
+    /// Connections that closed, and to whom. yamux doesn't wake streams of a connection we closed
+    /// ourselves (e.g. the relayed one after hole punching): a channel on it stalls at once, and
+    /// one to the same peer whose connection it doesn't know probes its stream.
+    pub(crate) closed: broadcast::Sender<(PeerId, ConnectionId)>,
     /// Set when the node shuts down: `Some(restarting)`. Channels tell their peers and end.
     pub(crate) going_away: watch::Sender<Option<bool>>,
 }
@@ -386,13 +477,13 @@ pub(crate) struct Resumable {
 impl Resumable {
     /// Whether a channel to `peer` asked for Tor only, so its Tor connection must stay.
     pub(crate) fn wants_tor(&self, peer: PeerId) -> bool {
-        self.channels.values().any(|(p, policy, _)| *p == peer && *policy == TorPolicy::Only)
+        self.channels.values().any(|(p, policy, _, _)| *p == peer && *policy == TorPolicy::Only)
     }
 }
 
 impl Default for Resumable {
     fn default() -> Self {
-        Self { channels: HashMap::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
+        Self { channels: HashMap::new(), ended: VecDeque::new(), addrs: HashMap::new(), closed: broadcast::channel(64).0, going_away: watch::channel(None).0 }
     }
 }
 
@@ -401,6 +492,11 @@ impl Node {
     /// [`CloseReason::PeerShutdown`]); new ones end at once. Waits up to two seconds for the peers
     /// to take it. [`Node::shutdown`] does this itself; call it first to say you're restarting, or
     /// before tearing down what holds the channels.
+    /// Every open channel's flow control (see [`ChannelFlow`]).
+    pub(crate) fn channel_flow(&self) -> Vec<ChannelFlow> {
+        lock(&self.resumable).channels.values().map(|(peer, _, _, gauges)| gauges.flow(*peer)).collect()
+    }
+
     pub async fn say_goodbye(&self, restarting: bool) {
         lock(&self.resumable).going_away.send_replace(Some(restarting));
         let deadline = crate::rt::Instant::now() + GOODBYE * 2;
@@ -425,13 +521,13 @@ impl Node {
         // or a clearnet one replacing Tor (`upgrade`). Once more, then, on what's there now; a
         // RESET is the peer's answer and final.
         let mut attempt = 0;
-        let stream = loop {
+        let (stream, connection, v2) = loop {
             attempt += 1;
             let tried = async {
-                let mut stream = self.open_stream(peer, protocol.clone(), policy).await?;
+                let (mut stream, connection, v2) = self.open_channel_stream(peer, &protocol, policy).await?;
                 write_frame(&mut stream, &Frame::Hello { id, received: 0 }, peer, &self.meter).await?;
-                let answer = handshake(&mut stream, peer, &self.meter).await?;
-                Ok::<_, Error>((stream, answer))
+                let answer = handshake(&mut stream, peer, &self.meter, v2).await?;
+                Ok::<_, Error>(((stream, connection, v2), answer))
             };
             match tried.await {
                 Ok((stream, Some(Frame::Hello { id: theirs, received: 0 }))) if theirs == id => break stream,
@@ -447,12 +543,12 @@ impl Node {
             crate::rt::sleep(Duration::from_millis(200)).await;
         };
         let (channel, driver) = Driver::new(self.clone(), id, peer, protocol, true, policy);
-        crate::rt::spawn(driver.run(Attach { stream, peer_received: 0, say_hello: false }));
+        crate::rt::spawn(driver.run(Attach { stream, connection, peer_received: 0, say_hello: false, told: 0, v2 }));
         Ok(channel)
     }
 }
 
-/// Reads the opener's HELLO and resumes the channel it names, or starts a new one.
+/// Reads the opener's HELLO (or RESUME) and resumes the channel it names, or starts a new one.
 /// `sink`: where new channels go, and the tor policy they get.
 async fn accept_channel(
     node: Node,
@@ -461,22 +557,28 @@ async fn accept_channel(
     protocol: StreamProtocol,
     mut stream: Stream,
     sink: Option<(mpsc::Sender<Channel>, TorPolicy)>,
+    v2: bool,
 ) {
-    let (id, received) = match handshake(&mut stream, peer, &node.meter).await {
-        Ok(Some(Frame::Hello { id, received })) => (id, received),
+    let (id, received, resuming) = match handshake(&mut stream, peer, &node.meter, v2).await {
+        Ok(Some(Frame::Hello { id, received })) => (id, received, false),
+        Ok(Some(Frame::Resume { id, received })) => (id, received, true),
         outcome => {
             tracing::debug!(%peer, %protocol, ?outcome, "dropping a stream without HELLO");
             return;
         }
     };
-    let resume = lock(&node.resumable).channels.get(&id).filter(|(p, _, _)| *p == peer).map(|(_, policy, tx)| (*policy, tx.clone()));
+    let (resume, ended) = {
+        let resumable = lock(&node.resumable);
+        let resume = resumable.channels.get(&id).filter(|(p, _, _, _)| *p == peer).map(|(_, policy, tx, _)| (*policy, tx.clone()));
+        (resume, resumable.ended.contains(&id))
+    };
     // A resumed channel keeps its own policy; a new one gets its protocol's.
     let policy = resume.as_ref().map(|(policy, _)| *policy).or(sink.as_ref().map(|(_, policy)| *policy)).unwrap_or_default();
     let allowed = match policy {
         TorPolicy::Auto => true,
         _ => matches!(node.over_tor(peer, connection).await, Ok(Some(over_tor)) if policy.allows(over_tor)),
     };
-    let attach = Attach { stream, peer_received: received, say_hello: true };
+    let attach = Attach { stream, connection: Some(connection), peer_received: received, say_hello: true, told: 0, v2 };
     if !allowed {
         tracing::debug!(%peer, %protocol, ?policy, "refusing a channel on a connection the tor policy refuses");
         return refuse(attach.stream, peer, &node.meter).await;
@@ -488,7 +590,9 @@ async fn accept_channel(
                 tracing::debug!(%peer, "channel is busy resuming, dropping the extra stream: {e}");
             }
         }
-        (None, Some((sink, policy))) if received == 0 => {
+        // v1 nodes from before RESUME resume with HELLO: one that has read nothing says 0, as an
+        // open does, so ended channels are remembered too. In v2 a HELLO only ever opens.
+        (None, Some((sink, policy))) if !resuming && received == 0 && (v2 || !ended) => {
             let (channel, driver) = Driver::new(node.clone(), id, peer, protocol, false, policy);
             match sink.try_send(channel) {
                 Ok(()) => {
@@ -497,7 +601,7 @@ async fn accept_channel(
                 Err(_) => refuse(attach.stream, peer, &node.meter).await,
             }
         }
-        // Unregistered, or resuming a channel we've forgotten.
+        // Unregistered, or resuming a channel that ended here or that we've forgotten.
         (None, _) => refuse(attach.stream, peer, &node.meter).await,
     }
 }
@@ -528,6 +632,67 @@ struct Consumed {
     /// Bytes of the DATA counted in `count`.
     bytes: AtomicU64,
     notify: Notify,
+}
+
+/// What [`Node::flow`] reads of a channel, shared with its driver and handles.
+struct Gauges {
+    protocol: StreamProtocol,
+    opener: bool,
+    credit: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    latest: Arc<LatestQueue>,
+    consumed: Arc<Consumed>,
+    /// Frames (DATA, SKIP, FIN) and DATA bytes received from the peer; minus `consumed`, unread.
+    received: AtomicU64,
+    received_bytes: AtomicU64,
+    resumes: AtomicU64,
+    state: watch::Receiver<ChannelState>,
+}
+
+/// One channel's flow control, for [`Node::flow`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChannelFlow {
+    pub peer: PeerId,
+    pub protocol: String,
+    /// We opened it.
+    pub opener: bool,
+    /// `open`, `stalled` (waiting to resume) or `closing`.
+    pub state: &'static str,
+    /// Messages sent (or queued to send) that the peer's app hasn't read yet: at most [`WINDOW`].
+    pub unacked: usize,
+    /// Their bytes: at most [`WINDOW_BYTES`], or one larger message alone.
+    pub unacked_bytes: usize,
+    /// Messages [`ChannelWriter::send_latest`] holds back while the window is full: at most [`WINDOW`].
+    pub latest_queued: usize,
+    /// Frames received that our app hasn't read yet. The peer can't send more than
+    /// `2 * WINDOW + 1` ahead (messages, a SKIP before each, FIN).
+    pub unread: u64,
+    pub unread_bytes: u64,
+    /// Times it moved to a new stream.
+    pub resumes: u64,
+}
+
+impl Gauges {
+    fn flow(&self, peer: PeerId) -> ChannelFlow {
+        let (received, consumed) = (self.received.load(Ordering::Relaxed), self.consumed.count.load(Ordering::Relaxed));
+        let (received_bytes, consumed_bytes) = (self.received_bytes.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        ChannelFlow {
+            peer,
+            protocol: self.protocol.to_string(),
+            opener: self.opener,
+            state: match &*self.state.borrow() {
+                ChannelState::Open => "open",
+                ChannelState::Stalled => "stalled",
+                ChannelState::Closed(_) => "closing",
+            },
+            unacked: WINDOW.saturating_sub(self.credit.available_permits()),
+            unacked_bytes: WINDOW_BYTES.saturating_sub(self.bytes.available_permits()),
+            latest_queued: lock(&self.latest.state).queue.len(),
+            unread: received.saturating_sub(consumed),
+            unread_bytes: received_bytes.saturating_sub(consumed_bytes),
+            resumes: self.resumes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 enum Outbound {
@@ -759,11 +924,37 @@ impl ChannelWriter {
     }
 }
 
-/// The current stream of a channel; its frames are read on a separate task.
+/// The current stream of a channel. Its frames are read and written on tasks of their own: a
+/// write can hang for as long as the connection takes to be found dead (the peer closed it, and
+/// the close didn't reach us, as over Tor), and the driver must still take the peer's resume.
 struct Link {
-    write: futures::io::WriteHalf<Stream>,
+    /// To the writer; `None` once our side is closed.
+    write: Option<mpsc::UnboundedSender<Frame>>,
     frames: mpsc::UnboundedReceiver<std::io::Result<Frame>>,
     reader: crate::rt::JoinHandle,
+    connection: Option<ConnectionId>,
+    /// Negotiated as v2: KEEPALIVE goes both ways (see [`SILENT`]).
+    v2: bool,
+    /// When bytes last came from the peer.
+    heard: Arc<std::sync::Mutex<crate::rt::Instant>>,
+    /// Dropped with the link: the writer then has `LINGER` to send what's queued.
+    _alive: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Link {
+    /// Queues `frame`; a write that fails comes back on `frames`. What the channel queues is
+    /// bounded by its window.
+    fn send(&self, frame: Frame) -> std::io::Result<()> {
+        match &self.write {
+            Some(tx) if tx.send(frame).is_ok() => Ok(()),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel stream closed")),
+        }
+    }
+
+    /// Closes our side once what's queued is out.
+    fn close(&mut self) {
+        self.write = None;
+    }
 }
 
 impl Drop for Link {
@@ -804,9 +995,13 @@ struct Driver {
     base: u64,
     fin_queued: bool,
     received: u64,
+    /// Bytes of the DATA counted in `received`.
+    received_bytes: u64,
     peer_fin: bool,
-    /// What we last told the peer we've consumed (ACK) or received (HELLO).
+    /// What we last told the peer our app has read (ACK or HELLO).
     acked_to_peer: u64,
+    /// Frames the peer resends after a resume that we already hold: dropped as they come.
+    skip: u64,
     reader_gone: bool,
     /// False once every writer handle is gone.
     outbound_open: bool,
@@ -818,10 +1013,11 @@ struct Driver {
     latest: Arc<LatestQueue>,
     /// The app closed while `latest` still held messages: FIN goes once they're out.
     fin_after_latest: bool,
-    /// `consumed.bytes` when we last sent ACK.
+    /// The bytes of the DATA counted in `acked_to_peer`.
     bytes_acked_to_peer: u64,
     state: watch::Sender<ChannelState>,
     attach: mpsc::Receiver<Attach>,
+    gauges: Arc<Gauges>,
 }
 
 impl Driver {
@@ -835,7 +1031,19 @@ impl Driver {
         let bytes = Arc::new(Semaphore::new(WINDOW_BYTES));
         let latest = Arc::new(LatestQueue::default());
         let _tag = node.tag(peer, protocol.to_string());
-        lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx));
+        let gauges = Arc::new(Gauges {
+            protocol: protocol.clone(),
+            opener,
+            credit: credit.clone(),
+            bytes: bytes.clone(),
+            latest: latest.clone(),
+            consumed: consumed.clone(),
+            received: AtomicU64::new(0),
+            received_bytes: AtomicU64::new(0),
+            resumes: AtomicU64::new(0),
+            state: state_rx.clone(),
+        });
+        lock(&node.resumable).channels.insert(id, (peer, policy, attach_tx, gauges.clone()));
         let channel = Channel {
             reader: ChannelReader { inbound: inbound_rx, consumed: consumed.clone(), state: state_rx.clone(), finished: false },
             writer: ChannelWriter { peer, protocol: protocol.clone(), outbound: outbound_tx, credit: credit.clone(), bytes: bytes.clone(), latest: latest.clone(), state: state_rx, closed: false },
@@ -852,8 +1060,10 @@ impl Driver {
             base: 0,
             fin_queued: false,
             received: 0,
+            received_bytes: 0,
             peer_fin: false,
             acked_to_peer: 0,
+            skip: 0,
             reader_gone: false,
             outbound_open: true,
             consumed,
@@ -866,12 +1076,14 @@ impl Driver {
             bytes_acked_to_peer: 0,
             state,
             attach,
+            gauges,
         };
         (channel, driver)
     }
 
     async fn run(mut self, first: Attach) {
         let mut next = Some(first);
+        let mut started = false;
         let end = loop {
             let attach = match next.take() {
                 Some(attach) => attach,
@@ -881,6 +1093,10 @@ impl Driver {
                 },
             };
             let Ok(link) = self.attach(attach).await else { continue };
+            if started {
+                self.gauges.resumes.fetch_add(1, Ordering::Relaxed);
+            }
+            started = true;
             self.state.send_if_modified(|s| std::mem::replace(s, ChannelState::Open) != ChannelState::Open);
             match self.pump(link).await {
                 Pumped::Done => break None,
@@ -892,7 +1108,14 @@ impl Driver {
                 Pumped::Ended(reason) => break Some(reason),
             }
         };
-        lock(&self.node.resumable).channels.remove(&self.id);
+        {
+            let mut resumable = lock(&self.node.resumable);
+            resumable.channels.remove(&self.id);
+            if resumable.ended.len() == ENDED {
+                resumable.ended.pop_front();
+            }
+            resumable.ended.push_back(self.id);
+        }
         self.state.send_replace(ChannelState::Closed(end));
         self.credit.close();
         self.bytes.close();
@@ -900,18 +1123,45 @@ impl Driver {
 
     /// Takes over `stream`: HELLO if we're the acceptor, then resend what the peer is missing.
     async fn attach(&mut self, attach: Attach) -> std::io::Result<Link> {
-        let (read, mut write) = attach.stream.split();
-        if attach.say_hello {
-            write_frame(&mut write, &Frame::Hello { id: self.id, received: self.received }, self.peer, &self.node.meter).await?;
-        }
-        self.acked_to_peer = self.received;
+        let (read, write) = attach.stream.split();
+        let v2 = attach.v2;
+        // HELLO says what our app has read, not what we hold: the peer gets credit only for what
+        // was read, so resuming never lets it send past the window. It resends the rest, and we
+        // drop the copies of what we already hold (`skip`).
+        let consumed = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
+        let told = if attach.say_hello { consumed.0 } else { attach.told };
+        (self.acked_to_peer, self.bytes_acked_to_peer) = (told, consumed.1);
+        self.skip = self.received.saturating_sub(told);
         self.drop_acked(attach.peer_received);
         let (frames_tx, frames) = mpsc::unbounded_channel();
         let (peer, meter) = (self.peer, self.node.meter.clone());
+        let (write_tx, mut queue) = mpsc::unbounded_channel();
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        // Weak: the reader ending (EOF) must still end `frames` while a write hangs.
+        let (errors, writer_meter) = (frames_tx.downgrade(), meter.clone());
+        crate::rt::spawn(async move {
+            let writing = std::pin::pin!(async move {
+                let mut write = write;
+                while let Some(frame) = queue.recv().await {
+                    write_frame(&mut write, &frame, peer, &writer_meter).await?;
+                }
+                write.close().await
+            });
+            let outcome = match futures::future::select(writing, gone).await {
+                futures::future::Either::Left((outcome, _)) => outcome,
+                // The link was dropped (ended, or moved to a new stream): what's queued gets a moment.
+                futures::future::Either::Right((_, writing)) => crate::rt::timeout(LINGER, writing).await.unwrap_or(Ok(())),
+            };
+            if let (Err(e), Some(errors)) = (outcome, errors.upgrade()) {
+                let _ = errors.send(Err(e));
+            }
+        });
+        let heard = Arc::new(std::sync::Mutex::new(crate::rt::Instant::now()));
+        let at = heard.clone();
         let reader = crate::rt::spawn(async move {
-            let mut read = read;
+            let mut read = Heard { read, at };
             loop {
-                match read_frame(&mut read, peer, &meter).await {
+                match read_frame(&mut read, peer, &meter, v2).await {
                     Ok(Some(frame)) => {
                         if frames_tx.send(Ok(frame)).is_err() {
                             return;
@@ -925,14 +1175,16 @@ impl Driver {
                 }
             }
         });
-        let mut link = Link { write, frames, reader };
+        let link = Link { write: Some(write_tx), frames, reader, connection: attach.connection, v2, heard, _alive: alive };
+        if attach.say_hello {
+            link.send(Frame::Hello { id: self.id, received: told })?;
+        }
         for sent in &self.unacked {
-            let frame = match sent {
+            link.send(match sent {
                 Sent::Data(message) => Frame::Data(message.clone()),
                 Sent::Skip(n) => Frame::Skip(*n),
                 Sent::Fin => Frame::Fin,
-            };
-            write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await?;
+            })?;
         }
         Ok(link)
     }
@@ -962,14 +1214,18 @@ impl Driver {
             (resumable.closed.subscribe(), resumable.going_away.subscribe())
         };
         let latest = self.latest.clone();
-        if let Err(e) = self.pull_latest(&mut link).await {
+        // A connection that closed before we subscribed (while the stream was being opened or
+        // resumed) told nobody: probe the stream once now, like on a `closed` event.
+        let probed = link.send(Frame::Ack(self.acked_to_peer));
+        if let Err(e) = probed.and(self.pull_latest(&mut link).await) {
             tracing::debug!(peer = %self.peer, error = %e, "channel stream broke");
             return Pumped::Lost;
         }
+        let mut keepalive = crate::rt::Instant::now() + KEEPALIVE;
         loop {
             if self.done() {
                 // Let the peer read our last ACK, then wait for it to close its side too.
-                let _ = link.write.close().await;
+                link.close();
                 let _ = crate::rt::timeout(LINGER, async { while link.frames.recv().await.is_some() {} }).await;
                 return Pumped::Done;
             }
@@ -990,10 +1246,10 @@ impl Driver {
                     None => return Pumped::Lost,
                 },
                 out = self.outbound.recv(), if self.outbound_open => match self.on_outbound(out) {
-                    Ok(Some(frame)) => write_frame(&mut link.write, &frame, self.peer, &self.node.meter).await,
+                    Ok(Some(frame)) => link.send(frame),
                     Ok(None) => Ok(()),
                     Err(reason) => {
-                        let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                        let _ = link.send(Frame::Reset);
                         return Pumped::Ended(reason);
                     }
                 },
@@ -1001,21 +1257,35 @@ impl Driver {
                     // Nobody will read what's queued: count it as consumed.
                     self.reader_gone = true;
                     self.consumed.count.store(self.received, Ordering::Relaxed);
+                    self.consumed.bytes.store(self.received_bytes, Ordering::Relaxed);
                     self.ack(&mut link).await
                 }
                 () = self.consumed.notify.notified() => self.ack(&mut link).await,
                 () = latest.notify.notified() => self.pull_latest(&mut link).await,
+                () = crate::rt::sleep_until(keepalive), if link.v2 => {
+                    keepalive += KEEPALIVE;
+                    let silent = crate::rt::Instant::now().duration_since(*lock(&link.heard));
+                    if silent >= SILENT {
+                        tracing::debug!(peer = %self.peer, ?silent, "the peer went quiet on the channel");
+                        return Pumped::Lost;
+                    }
+                    link.send(Frame::Keepalive)
+                }
                 Ok(restarting) = async { going_away.wait_for(Option::is_some).await.map(|r| r.unwrap_or_default()) } => {
-                    let _ = write_frame(&mut link.write, &Frame::GoAway { restarting }, self.peer, &self.node.meter).await;
+                    let _ = link.send(Frame::GoAway { restarting });
                     // Until the peer has it and drops its end: closing the connection right away could lose it.
-                    let _ = link.write.close().await;
+                    link.close();
                     let _ = crate::rt::timeout(GOODBYE, async { while link.frames.recv().await.is_some() {} }).await;
                     return Pumped::Ended(CloseReason::Closed);
                 }
-                peer = closed.recv() => match peer {
+                gone = closed.recv() => match gone {
+                    Ok((peer, _)) if peer != self.peer => Ok(()),
+                    Ok((_, connection)) if link.connection == Some(connection) => {
+                        tracing::debug!(peer = %self.peer, "the channel's connection closed");
+                        return Pumped::Lost;
+                    }
                     // A repeated ACK changes nothing for the peer, and fails on a dead stream.
-                    Ok(peer) if peer != self.peer => Ok(()),
-                    _ => write_frame(&mut link.write, &Frame::Ack(self.acked_to_peer), self.peer, &self.node.meter).await,
+                    _ => link.send(Frame::Ack(self.acked_to_peer)),
                 },
             };
             if let Err(e) = written {
@@ -1027,17 +1297,34 @@ impl Driver {
 
     /// Handles one frame from the peer; `Some` ends the stream.
     async fn on_frame(&mut self, frame: Frame, link: &mut Link) -> std::io::Result<Option<Pumped>> {
+        if self.skip > 0 && matches!(frame, Frame::Data(_) | Frame::Skip(_) | Frame::Fin) {
+            // A resend of what we held when the stream was resumed.
+            self.skip -= 1;
+            return Ok(None);
+        }
         match frame {
             Frame::Data(message) => {
                 self.received += 1;
+                self.received_bytes += message.len() as u64;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
+                self.gauges.received_bytes.store(self.received_bytes, Ordering::Relaxed);
+                // What an honest sender has unacknowledged: WINDOW messages, a SKIP before each,
+                // and FIN; in bytes WINDOW_BYTES, or one larger message alone.
+                if self.received - self.acked_to_peer > 2 * WINDOW as u64 + 1
+                    || self.received_bytes - self.bytes_acked_to_peer > MAX_MESSAGE as u64
+                {
+                    let _ = link.send(Frame::Reset);
+                    return Ok(Some(Pumped::Ended(CloseReason::Protocol("sent past the window".into()))));
+                }
                 if self.reader_gone || self.inbound.send(Inbound::Data(message)).is_err() {
                     // Like TCP: data for a closed reader resets the channel.
-                    let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                    let _ = link.send(Frame::Reset);
                     return Ok(Some(Pumped::Ended(CloseReason::Reset)));
                 }
             }
             Frame::Skip(lost) if !self.peer_fin => {
                 self.received += 1;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
                 if self.reader_gone || self.inbound.send(Inbound::Gap(lost)).is_err() {
                     self.consumed.count.fetch_add(1, Ordering::Relaxed);
                     self.ack(link).await?;
@@ -1045,6 +1332,7 @@ impl Driver {
             }
             Frame::Fin if !self.peer_fin => {
                 self.received += 1;
+                self.gauges.received.store(self.received, Ordering::Relaxed);
                 self.peer_fin = true;
                 if self.reader_gone || self.inbound.send(Inbound::Fin).is_err() {
                     self.consumed.count.fetch_add(1, Ordering::Relaxed);
@@ -1054,8 +1342,9 @@ impl Driver {
             Frame::Ack(upto) => self.drop_acked(upto),
             Frame::Reset => return Ok(Some(Pumped::Ended(CloseReason::Reset))),
             Frame::GoAway { restarting } => return Ok(Some(Pumped::Ended(CloseReason::PeerShutdown { restarting }))),
+            Frame::Keepalive => {}
             other => {
-                let _ = write_frame(&mut link.write, &Frame::Reset, self.peer, &self.node.meter).await;
+                let _ = link.send(Frame::Reset);
                 return Ok(Some(Pumped::Ended(CloseReason::Protocol(format!("unexpected {other:?}")))));
             }
         }
@@ -1110,16 +1399,16 @@ impl Driver {
                 if self.fin_after_latest {
                     self.fin_queued = true;
                     self.unacked.push_back(Sent::Fin);
-                    write_frame(&mut link.write, &Frame::Fin, self.peer, &self.node.meter).await?;
+                    link.send(Frame::Fin)?;
                 }
                 return Ok(());
             };
             if dropped > 0 {
                 self.unacked.push_back(Sent::Skip(dropped));
-                write_frame(&mut link.write, &Frame::Skip(dropped), self.peer, &self.node.meter).await?;
+                link.send(Frame::Skip(dropped))?;
             }
             self.unacked.push_back(Sent::Data(message.clone()));
-            write_frame(&mut link.write, &Frame::Data(message), self.peer, &self.node.meter).await?;
+            link.send(Frame::Data(message))?;
         }
         Ok(())
     }
@@ -1128,11 +1417,11 @@ impl Driver {
     /// has caught up.
     async fn ack(&mut self, link: &mut Link) -> std::io::Result<()> {
         let (consumed, bytes) = (self.consumed.count.load(Ordering::Relaxed), self.consumed.bytes.load(Ordering::Relaxed));
-        // After a resume, `acked_to_peer` is what we had received, which the app may not have read yet.
+        // `acked_to_peer` may trail what the app has read: after a resume it is what our HELLO said.
         let half = consumed.saturating_sub(self.acked_to_peer) >= WINDOW as u64 / 2
             || bytes.saturating_sub(self.bytes_acked_to_peer) >= WINDOW_BYTES as u64 / 2;
         if consumed > self.acked_to_peer && (half || consumed == self.received) {
-            write_frame(&mut link.write, &Frame::Ack(consumed), self.peer, &self.node.meter).await?;
+            link.send(Frame::Ack(consumed))?;
             (self.acked_to_peer, self.bytes_acked_to_peer) = (consumed, bytes);
         }
         Ok(())
@@ -1146,10 +1435,13 @@ impl Driver {
         let deadline = crate::rt::Instant::now() + RESUME_TIMEOUT;
         let mut going_away = lock(&self.node.resumable).going_away.subscribe();
         let mut tries = 0u32;
+        let mut legacy = false;
         loop {
             let node = self.node.clone();
+            // What our app has read (see `attach`).
+            let consumed = self.consumed.count.load(Ordering::Relaxed);
             let (peer, protocol, id, received, opener, policy) =
-                (self.peer, self.protocol.clone(), self.id, self.received, self.opener, self.policy);
+                (self.peer, self.protocol.clone(), self.id, consumed, self.opener, self.policy);
             let attempt = async move {
                 if tries > 0 {
                     crate::rt::sleep(RETRY).await;
@@ -1158,7 +1450,7 @@ impl Driver {
                 if !opener {
                     return std::future::pending().await;
                 }
-                reopen(&node, peer, protocol, id, received, policy).await
+                reopen(&node, peer, protocol, id, received, policy, legacy).await
             };
             tokio::select! {
                 () = crate::rt::sleep_until(deadline) => return Err(CloseReason::ResumeTimeout),
@@ -1170,6 +1462,11 @@ impl Driver {
                     Err(Reopen::Fatal(reason)) => return Err(reason),
                     Err(Reopen::Retry(why)) => {
                         tracing::debug!(peer = %self.peer, %why, "couldn't resume the channel yet");
+                        tries += 1;
+                    }
+                    Err(Reopen::Unanswered(why)) => {
+                        tracing::debug!(peer = %self.peer, %why, "no answer to RESUME: trying HELLO, as nodes before it resume");
+                        legacy = true;
                         tries += 1;
                     }
                 },
@@ -1184,6 +1481,8 @@ impl Driver {
 
 enum Reopen {
     Retry(String),
+    /// The peer dropped the stream on our RESUME without an answer: a node from before RESUME.
+    Unanswered(String),
     Fatal(CloseReason),
 }
 
@@ -1203,20 +1502,29 @@ async fn reopen(
     id: [u8; 16],
     received: u64,
     policy: TorPolicy,
+    legacy: bool,
 ) -> std::result::Result<Attach, Reopen> {
     let retry = |e: &dyn std::fmt::Display| Reopen::Retry(e.to_string());
-    let mut stream = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_stream(peer, protocol, policy))
+    let (mut stream, connection, v2) = crate::rt::timeout(HANDSHAKE_TIMEOUT, node.open_channel_stream(peer, &protocol, policy))
         .await
         .map_err(|e| retry(&e))?
         .map_err(|e| retry(&e))?;
-    write_frame(&mut stream, &Frame::Hello { id, received }, peer, &node.meter).await.map_err(|e| retry(&e))?;
-    match handshake(&mut stream, peer, &node.meter).await.map_err(|e| retry(&e))? {
+    // A v1 node from before RESUME can't read it and drops the stream: no answer, but no
+    // timeout. Only a v1 peer can be one: a v2 peer always gets RESUME.
+    let unanswered = |why: String| if legacy || v2 { Reopen::Retry(why) } else { Reopen::Unanswered(why) };
+    let hello = if legacy && !v2 { Frame::Hello { id, received } } else { Frame::Resume { id, received } };
+    write_frame(&mut stream, &hello, peer, &node.meter).await.map_err(|e| retry(&e))?;
+    let answer = handshake(&mut stream, peer, &node.meter, v2).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => retry(&e),
+        _ => unanswered(e.to_string()),
+    })?;
+    match answer {
         Some(Frame::Hello { id: theirs, received: peer_received }) if theirs == id => {
-            Ok(Attach { stream, peer_received, say_hello: false })
+            Ok(Attach { stream, connection, peer_received, say_hello: false, told: received, v2 })
         }
         // The peer has forgotten the channel (it ended there, or the peer restarted).
         Some(Frame::Reset) => Err(Reopen::Fatal(CloseReason::Reset)),
-        None => Err(Reopen::Retry("stream closed during HELLO".into())),
+        None => Err(unanswered("stream closed during HELLO".into())),
         Some(other) => Err(Reopen::Fatal(CloseReason::Protocol(format!("answered {other:?} to HELLO")))),
     }
 }
@@ -1229,6 +1537,7 @@ mod tests {
     fn frames_round_trip_and_reject_garbage() {
         let frames = [
             Frame::Hello { id: [7; 16], received: 1 << 40 },
+            Frame::Resume { id: [7; 16], received: 3 },
             Frame::Data(b"hi".to_vec()),
             Frame::Data(Vec::new()),
             Frame::Ack(42),
@@ -1237,6 +1546,7 @@ mod tests {
             Frame::GoAway { restarting: true },
             Frame::GoAway { restarting: false },
             Frame::Skip(3),
+            Frame::Keepalive,
         ];
         for frame in frames {
             let bytes = frame.encode();

@@ -330,6 +330,386 @@ async fn raw_streams_carry_bytes_as_they_are() {
     assert!(a.status().await.unwrap().traffic[&b.peer_id()].sent >= 15);
 }
 
+/// A raw stream dropped before it's closed is cut off, not ended: the peer reads an error, never a
+/// clean end of half the bytes. On QUIC and on TCP (yamux) alike (vendor/libp2p-quic/PATCHED.md).
+/// Found by the chaos lab (plans/chaos-net.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_raw_stream_is_an_error_for_the_peer() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    for transport in ["/quic-v1", "/tcp/"] {
+        let (a, _a_events) = Node::start(config()).await.unwrap();
+        let (b, _b_events) = Node::start(config()).await.unwrap();
+        let mut b_in = b.accept_raw("/test/raw/1").unwrap();
+        let addrs: Vec<Multiaddr> = b.listen_addrs().await.unwrap().into_iter().filter(|a| a.to_string().contains(transport)).collect();
+        a.dial(b.peer_id(), addrs).await.unwrap();
+
+        let mut a_stream = timeout(T, a.open_raw(b.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+        a_stream.write_all(b"the first half").await.unwrap();
+        a_stream.flush().await.unwrap();
+        let mut b_stream = timeout(T, b_in.next()).await.unwrap().unwrap();
+        let mut first = [0u8; 14];
+        timeout(T, b_stream.read_exact(&mut first)).await.unwrap().unwrap();
+        drop(a_stream);
+        let mut rest = Vec::new();
+        let end = timeout(T, b_stream.read_to_end(&mut rest)).await.unwrap();
+        assert!(end.is_err(), "{transport}: a clean end ({end:?}) after {} bytes of an abandoned stream", rest.len());
+
+        // The connection going away under an open stream is no clean end either.
+        let mut a_stream = timeout(T, a.open_raw(b.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+        a_stream.write_all(b"the first half").await.unwrap();
+        a_stream.flush().await.unwrap();
+        let mut b_stream = timeout(T, b_in.next()).await.unwrap().unwrap();
+        timeout(T, b_stream.read_exact(&mut first)).await.unwrap().unwrap();
+        a.disconnect(b.peer_id()).await.unwrap();
+        let end = timeout(T, b_stream.read_to_end(&mut rest)).await.unwrap();
+        assert!(end.is_err(), "{transport}: a clean end ({end:?}) when the connection closed");
+        drop(a_stream);
+    }
+}
+
+/// Resuming doesn't hand the sender credit for messages the peer's app hasn't read: however often
+/// the channel resumes, the reader holds at most a window. Found by the chaos lab
+/// (plans/chaos-net.md): each resume let the sender push another window on top.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_never_lets_the_peer_send_past_the_window() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let sending = tokio::spawn(async move {
+        for i in 0u32..64 {
+            a_ch.send(&i.to_be_bytes()).await.unwrap();
+        }
+        a_ch
+    });
+    // B's app reads nothing while the connection breaks, again and again.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        a.disconnect(b.peer_id()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let unread = b.flow().channels.iter().map(|c| c.unread).max().unwrap();
+    assert!(unread <= 2 * libp2p_rtc::WINDOW as u64 + 1, "B holds {unread} unread frames");
+    // Everything still arrives, once and in order.
+    for i in 0u32..64 {
+        assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), i.to_be_bytes(), "message {i}");
+    }
+    let mut a_ch = timeout(T, sending).await.unwrap().unwrap();
+    a_ch.close().await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap(), None);
+}
+
+/// A channel that already ended on the acceptor can't be resumed into a new one: the opener's
+/// HELLO says 0 frames read when it only ever sent, which is what opening a channel says too.
+/// Found by the chaos lab (plans/chaos-net.md): the acceptor's app got a new channel that began
+/// mid-stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_a_channel_the_acceptor_ended_is_reset() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"one").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    // B gives up on the channel while the connection is down: A never hears of it.
+    let mut b_state = b_ch.state();
+    b.disconnect(a.peer_id()).await.unwrap();
+    timeout(T, b_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled)).await.unwrap().unwrap();
+    b_ch.reset();
+    let end = timeout(T, a_state.wait_for(|s| matches!(s, libp2p_rtc::ChannelState::Closed(_)))).await.expect("A's channel never ended").unwrap().clone();
+    assert_eq!(end, libp2p_rtc::ChannelState::Closed(Some(libp2p_rtc::CloseReason::Reset)));
+    assert!(timeout(Duration::from_secs(1), b_in.next()).await.is_err(), "B's app got A's resumed channel as a new one");
+}
+
+/// A node that restarted (without saying goodbye) has forgotten every channel: resuming one there
+/// is reset, even when the opener has read nothing. RESUME, unlike HELLO, never opens a channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_into_a_restarted_node_is_reset() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let mut b_config = config();
+    b_config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    let (b_key, b_dir) = (b_config.keypair.clone(), b_config.onion.clone());
+    let (b, _b_events) = Node::start(b_config).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let b_addrs = b.listen_addrs().await.unwrap();
+    a.dial(b.peer_id(), b_addrs.clone()).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"one").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    // B goes away while the connection is down, so A isn't told, and comes back as it was.
+    let mut b_state = b_ch.state();
+    b.disconnect(a.peer_id()).await.unwrap();
+    timeout(T, b_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled)).await.unwrap().unwrap();
+    b.shutdown().await;
+    drop((b_ch, b_in));
+    let listen: Vec<Multiaddr> = b_addrs.iter().map(|a| a.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()).collect();
+    let (b, _b_events) = timeout(T, async {
+        loop {
+            let mut b_config = config();
+            (b_config.keypair, b_config.onion, b_config.listen) = (b_key.clone(), b_dir.clone(), listen.clone());
+            match Node::start(b_config).await {
+                Ok(started) => break started,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await, // the port is still taken
+            }
+        }
+    })
+    .await
+    .expect("B never came back");
+    let mut b_in = b.accept(FILES).unwrap();
+    let end = timeout(T, a_state.wait_for(|s| matches!(s, libp2p_rtc::ChannelState::Closed(_)))).await.expect("A's channel never ended").unwrap().clone();
+    assert_eq!(end, libp2p_rtc::ChannelState::Closed(Some(libp2p_rtc::CloseReason::Reset)));
+    assert!(timeout(Duration::from_secs(1), b_in.next()).await.is_err(), "the restarted B got A's resumed channel as a new one");
+}
+
+/// A node from before RESUME can't read it and drops the stream: the opener resumes with HELLO.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_falls_back_to_hello_for_older_nodes() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    async fn frame(s: &mut libp2p_rtc::RawStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        s.read_exact(&mut header).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+        s.read_exact(&mut body).await.unwrap();
+        (header[0], body)
+    }
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    // B is an acceptor from before RESUME, frame by frame.
+    let mut b_in = b.accept_raw(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let old_acceptor = tokio::spawn(async move {
+        let mut kinds = Vec::new();
+        loop {
+            let mut s = b_in.next().await.unwrap();
+            let (kind, body) = frame(&mut s).await;
+            kinds.push(kind);
+            if kind != 0 {
+                continue; // dropped: an old node can't decode it
+            }
+            let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+            s.write_all(&hello).await.unwrap();
+            s.flush().await.unwrap();
+            let (kind, data) = loop {
+                match frame(&mut s).await {
+                    (2, _) => {} // ACKs
+                    other => break other,
+                }
+            };
+            assert_eq!((kind, &data[..]), (1, &b"one"[..]));
+            if kinds.len() > 1 {
+                return (kinds, s);
+            }
+        }
+    });
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    a_ch.send(b"one").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.disconnect(b.peer_id()).await.unwrap();
+    // B never acknowledged "one": it comes again on the resumed stream.
+    let (kinds, _s) = timeout(T, old_acceptor).await.expect("A never resumed with HELLO").unwrap();
+    assert_eq!(kinds, [0, 7, 0], "open, RESUME (dropped), then HELLO");
+}
+
+/// Two current nodes negotiate v2 of the channel protocol, where frame types a node doesn't know
+/// are skipped, not an error: later versions can add frames without breaking it.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_negotiate_v2_and_skip_frames_they_dont_know() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    // B: a v2 acceptor frame by frame, on the name only v2 nodes offer.
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut s = b_in.next().await.unwrap();
+        let mut header = [0u8; 5];
+        s.read_exact(&mut header).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+        s.read_exact(&mut body).await.unwrap();
+        assert_eq!(header[0], 0, "HELLO first");
+        let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+        let unknown = [&[200u8][..], &3u32.to_be_bytes(), b"new"].concat();
+        let data = [&[1u8][..], &1u32.to_be_bytes(), b"x"].concat();
+        s.write_all(&[hello, unknown, data].concat()).await.unwrap();
+        s.flush().await.unwrap();
+        s
+    });
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let _s = timeout(T, acceptor).await.unwrap().unwrap();
+    assert_eq!(timeout(T, a_ch.recv()).await.unwrap().unwrap().unwrap(), b"x");
+}
+
+/// A v2 peer understands RESUME: one that drops the stream unanswered is asked again with RESUME,
+/// never with the HELLO that v1 nodes from before RESUME need.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_resume_never_falls_back_to_hello() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut kinds = Vec::new();
+        let mut open = None;
+        while kinds.len() < 3 {
+            let mut s = b_in.next().await.unwrap();
+            let mut header = [0u8; 5];
+            s.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            kinds.push(header[0]);
+            if header[0] == 0 {
+                let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+                s.write_all(&hello).await.unwrap();
+                s.flush().await.unwrap();
+                open = Some(s); // dropped streams after this one: no answer
+            }
+        }
+        drop(open);
+        kinds
+    });
+    let _a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.disconnect(b.peer_id()).await.unwrap();
+    let kinds = timeout(Duration::from_secs(30), acceptor).await.expect("A stopped resuming").unwrap();
+    assert_eq!(kinds, [0, 7, 7], "open, then RESUME again and again");
+}
+
+/// A v2 channel's stream that goes silent stalls the channel, even on a connection that's fine
+/// (it answers pings): KEEPALIVE every 5 s, and 30 s of silence is a dead stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v2_channel_whose_peer_goes_silent_stalls() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept_raw(&format!("{FILES}+rtc/2")).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut s = b_in.next().await.unwrap();
+        let mut kinds = Vec::new();
+        let started = std::time::Instant::now();
+        // Answer HELLO, then only read: B's app is there, its side of the stream silent.
+        while started.elapsed() < Duration::from_secs(12) {
+            let mut header = [0u8; 5];
+            s.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
+            s.read_exact(&mut body).await.unwrap();
+            if header[0] == 0 {
+                let hello = [&[0u8][..], &24u32.to_be_bytes(), &body[..16], &0u64.to_be_bytes()].concat();
+                s.write_all(&hello).await.unwrap();
+                s.flush().await.unwrap();
+            }
+            kinds.push(header[0]);
+        }
+        (kinds, s)
+    });
+    let a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let opened = std::time::Instant::now();
+    let (kinds, _s) = timeout(T, acceptor).await.unwrap().unwrap();
+    assert!(kinds.iter().filter(|k| **k == 8).count() >= 2, "A sent no KEEPALIVE: {kinds:?}");
+    timeout(Duration::from_secs(40), a_state.wait_for(|s| *s == libp2p_rtc::ChannelState::Stalled))
+        .await
+        .expect("A's channel never noticed the peer went silent")
+        .unwrap();
+    assert!(opened.elapsed() >= Duration::from_secs(25), "stalled before the silence was long enough");
+}
+
+/// A connection that goes quiet without closing (the peer gone over Tor, a path silently dropped)
+/// is closed once it stops answering pings, so its channels stall and can resume instead of
+/// waiting on it forever. Found by the chaos lab (plans/chaos-net.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_goes_quiet_is_closed_and_its_channels_stall() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let b_tcp: std::net::SocketAddr = b
+        .listen_addrs()
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|addr| {
+            let mut it = addr.iter();
+            match (it.next(), it.next()) {
+                (Some(libp2p::multiaddr::Protocol::Ip4(ip)), Some(libp2p::multiaddr::Protocol::Tcp(port))) => Some((ip, port).into()),
+                _ => None,
+            }
+        })
+        .unwrap();
+    // A TCP proxy between them that, once frozen, forwards nothing but keeps both sockets open.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", proxy.local_addr().unwrap().port()).parse().unwrap();
+    let (freeze, frozen) = tokio::sync::watch::channel(false);
+    async fn pipe(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, mut frozen: tokio::sync::watch::Receiver<bool>) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            tokio::select! {
+                // Frozen: hold both halves open and forward nothing, ever.
+                _ = frozen.changed() => std::future::pending::<()>().await,
+                n = from.read(&mut buf) => match n {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => if to.write_all(&buf[..n]).await.is_err() { return },
+                },
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let (inbound, _) = proxy.accept().await.unwrap();
+        let outbound = tokio::net::TcpStream::connect(b_tcp).await.unwrap();
+        let ((in_r, in_w), (out_r, out_w)) = (inbound.into_split(), outbound.into_split());
+        tokio::spawn(pipe(in_r, out_w, frozen.clone()));
+        tokio::spawn(pipe(out_r, in_w, frozen));
+    });
+    a.dial(b.peer_id(), vec![proxy_addr]).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut a_state = a_ch.state();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    a_ch.send(b"one").await.unwrap();
+    assert_eq!(timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap(), b"one");
+    // Raw streams B drains, so that once frozen A's writes fill the sockets: closing the connection
+    // then never finishes (yamux can't flush its GoAway), as over a Tor stream gone dead.
+    let mut b_raw = b.accept_raw("/test/fill/1").unwrap();
+    tokio::spawn(async move {
+        while let Some(mut s) = b_raw.next().await {
+            tokio::spawn(async move { while futures::AsyncReadExt::read(&mut s, &mut [0u8; 65536]).await.is_ok_and(|n| n > 0) {} });
+        }
+    });
+    for _ in 0..64 {
+        let mut s = a.open_raw(b.peer_id(), "/test/fill/1").await.unwrap();
+        tokio::spawn(async move { while futures::AsyncWriteExt::write_all(&mut s, &[0u8; 65536]).await.is_ok() {} });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    freeze.send(true).unwrap();
+    timeout(Duration::from_secs(120), a_state.wait_for(|s| *s != libp2p_rtc::ChannelState::Open))
+        .await
+        .expect("A's channel never noticed its connection went quiet")
+        .unwrap();
+    // And it resumes as soon as B is reachable another way.
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+    a_ch.send(b"two").await.unwrap();
+    // The resume already under way may first spend up to 20 s looking B up.
+    assert_eq!(timeout(Duration::from_secs(60), b_ch.recv()).await.expect("the channel never resumed").unwrap().unwrap(), b"two");
+}
+
+/// Two dials to one peer at once: the one that fails must not fail the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_dial_does_not_fail_another_in_flight() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let refused: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+    let (bad, good) = tokio::join!(a.dial(b.peer_id(), vec![refused]), a.dial(b.peer_id(), b.listen_addrs().await.unwrap()));
+    assert!(bad.is_err());
+    good.expect("the good dial was failed with the refused one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_resume_after_the_connection_breaks() {
     let (a, _a_events) = Node::start(config()).await.unwrap();
@@ -392,6 +772,32 @@ async fn unread_bytes_are_bounded_as_well_as_messages() {
         timeout(T, b_ch.recv()).await.unwrap().unwrap().unwrap();
     }
     timeout(T, a_write.send(&mib)).await.expect("room again").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_sends_past_the_window_is_reset() {
+    use futures::AsyncWriteExt;
+    use libp2p_rtc::{ChannelState, CloseReason};
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    a.dial(b.peer_id(), b.listen_addrs().await.unwrap()).await.unwrap();
+
+    // A speaks the wire format by hand and ignores the window: HELLO, then 40 messages while B
+    // reads none (16, a SKIP before each and FIN are the most an honest sender has in flight).
+    let mut a_stream = timeout(T, a.open_raw(b.peer_id(), FILES)).await.unwrap().unwrap();
+    let mut bytes = vec![0, 0, 0, 0, 24];
+    bytes.extend_from_slice(&[7; 24][..16]);
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    for i in 0..40u8 {
+        bytes.extend_from_slice(&[1, 0, 0, 0, 1, i]);
+    }
+    a_stream.write_all(&bytes).await.unwrap();
+    a_stream.flush().await.unwrap();
+
+    let b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    let end = timeout(T, b_ch.state().wait_for(|s| matches!(s, ChannelState::Closed(_)))).await.unwrap().unwrap().clone();
+    assert!(matches!(end, ChannelState::Closed(Some(CloseReason::Protocol(_)))), "{end:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,4 +966,98 @@ async fn tor_policy_keeps_channels_off_connections_it_refuses() {
     let mut b_ch = timeout(T, b_any.next()).await.unwrap().unwrap();
     a_ch.send(b"clearnet").await.unwrap();
     assert_eq!(b_ch.recv().await.unwrap().unwrap(), b"clearnet");
+}
+
+/// A TCP forwarder in front of `target`. `freeze()` stops every connection open so far without
+/// closing it: neither end hears from the other again, as with a Tor circuit that went quiet.
+/// Later connections are forwarded as usual.
+async fn freezable_proxy(target: std::net::SocketAddr) -> (Multiaddr, impl Fn()) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    async fn forward(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, frozen: impl Fn() -> bool) {
+        let mut buf = vec![0u8; 16 * 1024];
+        while !frozen() {
+            match timeout(Duration::from_millis(50), from.read(&mut buf)).await {
+                Err(_) => continue,
+                Ok(Ok(0) | Err(_)) => return,
+                Ok(Ok(n)) if to.write_all(&buf[..n]).await.is_err() => return,
+                Ok(Ok(_)) => {}
+            }
+        }
+        // Both sockets stay open, and silent, for good.
+        std::future::pending::<()>().await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", listener.local_addr().unwrap().port()).parse().unwrap();
+    let (accepted, frozen_below) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (acc, frozen) = (accepted.clone(), frozen_below.clone());
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let index = acc.fetch_add(1, Ordering::SeqCst);
+            let outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+            let ((ir, iw), (or, ow)) = (inbound.into_split(), outbound.into_split());
+            let (f1, f2) = (frozen.clone(), frozen.clone());
+            tokio::spawn(forward(ir, ow, move || index < f1.load(Ordering::SeqCst)));
+            tokio::spawn(forward(or, iw, move || index < f2.load(Ordering::SeqCst)));
+        }
+    });
+    (addr, move || frozen_below.store(accepted.load(Ordering::SeqCst), Ordering::SeqCst))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_resume_while_the_peer_is_stuck_writing_to_the_old_stream() {
+    // The peer that didn't break the connection (we closed it, e.g. moving off Tor) keeps
+    // sending into it, unaware, until yamux's window is full. It must still take the resume.
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let (b, _b_events) = Node::start(config()).await.unwrap();
+    let mut b_in = b.accept(FILES).unwrap();
+    let b_tcp = tcp_addr(&b.listen_addrs().await.unwrap()).to_string();
+    let port: u16 = b_tcp.split("/tcp/").nth(1).unwrap().split('/').next().unwrap().parse().unwrap();
+    let (proxy, freeze) = freezable_proxy(([127, 0, 0, 1], port).into()).await;
+    a.dial(b.peer_id(), vec![proxy]).await.unwrap();
+    let mut a_ch = a.open_channel(b.peer_id(), FILES).await.unwrap();
+    let mut b_ch = timeout(T, b_in.next()).await.unwrap().unwrap();
+    b_ch.send(b"before").await.unwrap();
+    assert_eq!(timeout(T, a_ch.recv()).await.unwrap().unwrap().unwrap(), b"before");
+
+    freeze();
+    // 1 MiB, inside the channel's window but well past yamux's: B's writes hang.
+    let chunk = vec![7u8; 64 * 1024];
+    for _ in 0..16 {
+        b_ch.send(&chunk).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.disconnect(b.peer_id()).await.unwrap();
+
+    for i in 0..16 {
+        let m = timeout(T, a_ch.recv()).await.unwrap_or_else(|_| panic!("message {i} timed out: the channel didn't resume"));
+        assert_eq!(m.unwrap().unwrap(), chunk);
+    }
+}
+
+/// A node started again in the same process (rtc-node applying new settings) waits for the ports
+/// the old one still holds. Found by the chaos lab (plans/chaos-net.md): rtc-node exited instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_restarted_on_the_same_ports_waits_for_them() {
+    let (a, _a_events) = Node::start(config()).await.unwrap();
+    let mut again = config();
+    again.listen = a.listen_addrs().await.unwrap().into_iter().map(|a| a.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect()).collect();
+    // A stream still held when A shuts down (a channel, a subscription) must not keep its QUIC
+    // connection, and so A's socket, alive.
+    let (c, _c_events) = Node::start(config()).await.unwrap();
+    let mut a_in = a.accept_raw("/test/raw/1").unwrap();
+    let quic: Vec<Multiaddr> = a.listen_addrs().await.unwrap().into_iter().filter(|a| a.to_string().contains("/quic-v1")).collect();
+    c.dial(a.peer_id(), quic).await.unwrap();
+    let _c_stream = timeout(T, c.open_raw(a.peer_id(), "/test/raw/1")).await.unwrap().unwrap();
+    let held = timeout(T, a_in.next()).await.unwrap().unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        a.shutdown().await;
+    });
+    let (b, _b_events) = timeout(T, Node::start(again)).await.unwrap().expect("listens once A lets go");
+    drop(held);
+    b.shutdown().await;
 }

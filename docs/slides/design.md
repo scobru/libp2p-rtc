@@ -168,7 +168,7 @@ First consumer: **Spore** (its radio and data channels).
 | `android/` | the Android app: rtc-node in the background, dashboard, access for other apps |
 | `nix/` | NixOS modules (relay, collector), the NAT VM test, a private Tor network |
 | `examples/` | the video call app, Docker Compose files |
-| `vendor/` | a patched `libp2p-stream` (open a stream on a chosen connection) |
+| `vendor/` | patched `libp2p-stream`, `libp2p-quic`, `libp2p-relay`, `yamux`: each has a `PATCHED.md` |
 
 ---
 
@@ -191,7 +191,7 @@ flowchart TB
   task --> swarm["libp2p Swarm"]
   st --- swarm
   swarm --- t["transports<br/>TCP + Noise + yamux · QUIC<br/>WebSocket · Tor"]
-  swarm --- b["behaviours<br/>relay client + server · DCUtR · identify<br/>AutoNAT v2 · ping · gossipsub · Kademlia<br/>UPnP · mDNS · request-response"]
+  swarm --- b["behaviours<br/>relay client + server · DCUtR · identify<br/>AutoNAT v2 · ping (3 lost: close) · gossipsub · Kademlia<br/>UPnP · mDNS · request-response"]
 ```
 
 <style scoped>img[alt="diagram"] { --dh: 430px; }</style>
@@ -352,7 +352,7 @@ Every node relays **while a public IPv4/IPv6 address is confirmed** (AutoNAT, UP
 | `RelayLimits` default | |
 |---|---|
 | per circuit | 256 MiB, 1 h |
-| circuits | 16 total, 4 per peer |
+| circuits | 256 total, 16 per peer (both ways) |
 | reservations | 128 |
 | free allowance per peer | 16 MiB |
 | proof-of-work price | 1 byte per hash, ≤ 1 GiB per challenge |
@@ -366,7 +366,7 @@ libp2p's own defaults (128 KiB, 2 min) only cover hole-punch coordination.
 ## Metering is reciprocity, not payment
 
 - **Ledger:** per peer, bytes it gave us (relayed for us, or bought with proof-of-work) minus bytes we gave it. We relay while `balance + free_allowance > 0`.
-- **Receipts:** every second the payer signs `(relay, payer, epoch, cumulative bytes)`. Cumulative, so replays change nothing.
+- **The relay counts** each side's bytes as it forwards them; past the allowance it refuses new circuits, one allowance further it cuts them. Payers still sign receipts each second, for older relays; relays only check them.
 - **Proof-of-work** buys credit when it runs out, at most 2^31 hashes (~2 CPU-min) per relay per hour:
 
 ```mermaid
@@ -458,21 +458,23 @@ flowchart LR
 
 ## Message channels
 
-One libp2p stream per channel, so libp2p negotiates the protocol. Frames: `u8 type | u32 len (BE) | body`.
+A stream per channel, negotiated as `P+rtc/2` (v2) before `P` (v1). Frames `u8 type | u32 len | body`:
 
 | type | body |
 |---|---|
-| `0` HELLO | 16-byte channel id, `u64` frames received |
+| `0` HELLO | 16-byte channel id, `u64` frames read |
 | `1` DATA | one message, ≤ 16 MiB |
 | `2` ACK | `u64` frames the receiving **app has read** |
 | `3` FIN | the sender sends no more |
 | `4` RESET | abort |
 | `5` SKIP | `u64`: the sender dropped this many here (live) |
 | `6` GOAWAY | `u8` restarting: the sender's node is stopping, the channel ends now |
+| `7` RESUME | as HELLO, on a new stream for a channel the opener has: never opens one |
+| `8` KEEPALIVE | v2: every 5 s; 30 s of silence stalls the channel |
 
-- ACK means *read by the app*, not *arrived*: the **window: 16 frames, 4 MiB** bounds memory on both sides (a bigger message goes alone).
-- `raw` framing: the stream's bytes as they are, for other libp2p implementations. No resumption.
-- `live` (`send_latest`): sends never wait; when the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
+- ACK means *read by the app*: the **window, 16 frames / 4 MiB**, bounds memory on both sides; past it, RESET.
+- `raw` framing: the stream's bytes as they are; no resumption, and one cut off is reset.
+- `live` (`send_latest`): never waits; while the peer is behind, the **oldest unsent** are dropped and it gets a `gap`.
 
 ---
 
@@ -483,17 +485,18 @@ sequenceDiagram
   participant O as Opener
   participant A as Acceptor
   Note over O,A: stream breaks: both keep state 60 s, "stalled"
-  O->>A: reconnect, new stream: HELLO {same id, frames received}
+  O->>A: reconnect, new stream: RESUME {same id, frames its app read}
   A->>O: HELLO {its count}
-  Note over O,A: resend frames after the other's count, "resumed"
+  Note over O,A: resend frames after the other's count, "resumed"<br/>(copies of what a side holds unread are dropped)
 ```
 
 <style scoped>img[alt="diagram"] { --dh: 290px; }</style>
 
 Reconnecting tries known addresses, then discovery. Only the opener opens the new stream.
 
-- Unknown id with a non-zero count → RESET (the peer restarted).
-- yamux doesn't wake streams of a connection we closed ourselves, so on every connection close each channel writes a repeated ACK: a dead stream fails at once and stalls.
+- HELLO counts what the app *read*, like an ACK: resuming never hands the sender credit for unread frames, so a reader holds at most a window however often it resumes.
+- RESUME for an unknown id → RESET (ended here, or the peer restarted). v1 nodes from before RESUME drop it unread: the opener falls back to HELLO.
+- yamux doesn't wake streams of a connection we closed: a channel stalls when its own connection closes, and probes with a repeated ACK on others' and on a new stream.
 
 ---
 
@@ -533,7 +536,7 @@ flowchart LR
 - **Address** `/…/p2p/<relay>/p2p-circuit/onion3/<addr>:<port>/p2p/<peer>`; a browser's `dial` rewrites bare `/onion3` addresses through ≤ 2 relays announcing `onion`.
 - **Request:** 35-byte onion address + port; **answer:** one byte (ok, off, no credit, full, unreachable, timeout), then the raw pipe.
 - **Onion only, libp2p only:** never clearnet; the first bytes must be multistream-select's header.
-- **Billed like a circuit, both ways:** receipts for what the browser sends; what the relay pipes back it counts, and the browser counts the same.
+- **Billed like a circuit, both ways:** the relay counts what the browser sends and what it pipes back; the browser counts the same.
 - The relay learns the browser's IP and the onion address, never the peer's IP.
 
 ---
@@ -561,8 +564,8 @@ flowchart LR
 ← {"ev":"stalled","ch":1}   ← {"ev":"resumed","ch":1}   // hole punched, now direct
 ```
 
-- Requests: `hello`, `register`, `open`, `close`, `reset`, `publish`, `subscribe`, `set_header`, `status`, `graph`, `get_node_hint`.
-- **Flow control:** client → node by credit (16 frames per channel; sending without credit closes the session); node → client by WebSocket backpressure.
+- Requests: `hello`, `register`, `open`, `credit`, `close`, `reset`, `publish`, `subscribe`, `set_header`, `status`, `graph`, `get_node_hint`.
+- **Flow control:** client → node by credit (16 frames per channel; sending without credit closes the session); node → client by WebSocket backpressure, or with `hello`'s `recvCredit` by credit the client returns as it reads (16 frames; the peer's sends wait for it).
 - Dialling, reservations, credit and disconnects aren't requests: the node handles them.
 
 ---
@@ -590,6 +593,7 @@ Grants are per origin, stored hashed in `grants.json`, listed and revoked in the
 
 - **Config:** every option is a flag and a key in `<state-dir>/config.json`; flags win. `PATCH /admin/config` writes the file and restarts the node in-process (sessions close with `1012`).
 - **Admin UI** on the same port (`/`): overview, connection graph, peers, relays, apps (grants), lag probes, settings form built from `GET /admin`'s option list.
+- **`GET /admin/flow`:** every channel's window and unread frames, replicator queues, sessions' WebSocket queues (`Node::flow`, web `flow()`): to see buffers stay bounded.
 - **State dir:**
 
 | file | contents |
@@ -717,15 +721,28 @@ flowchart LR
 | unit tests in `src/` | framing, records, ledger, tickets, queue limits, update trial |
 | `tests/connect.rs` | dialling, relays, hole punching on loopback, channels and resumption |
 | `tests/discovery.rs`, `tests/autorelay.rs` | records, DHT, peer exchange, mesh; RelayBook and reservations |
-| `tests/metering.rs` | receipts, credit, proof-of-work |
+| `tests/metering.rs` | relay counting, credit, cut circuits, proof-of-work |
 | `tests/replicate.rs` | fan-out, slow subscribers, tickets, takeover, failover, who subscribes |
 | `tests/rtc_node.rs` | rtc-node processes over the client protocol |
 | `tests/tor.rs` | onion-only refuses leaking settings; live Tor (`--ignored`) |
 | `tests/onion_relay.rs` | onion pipes on loopback (TCP for Tor): channels, billing both ways, refusals |
 | `nix/vm-test.nix` (`nix flake check`) | real cone and symmetric NATs, relay quota, a private Tor network (chutney), an onion pipe |
+| `nix/chaos.nix` (`nix run .#chaos`, nightly) | the chaos lab: 25 nodes under seeded faults, every message checked (next slide) |
 | `web/e2e`, `examples/call/e2e` | Playwright: browsers through a relay; the call app |
 
 Run with `cargo test --workspace`. Don't run `cargo fmt` on the repo.
+
+---
+
+<!-- _class: small -->
+
+## The chaos lab (`plans/chaos-net.md`)
+
+- **One VM, 25 namespaces** (`nix/chaos.nix`): 3 relays, public peers, cone / symmetric / double / UDP-less NATs, Tor-only nodes (chutney), and 4 browsers (Chromium, the web SDK over plain `/ws` to `r<n>.local`).
+- **Workload:** `rtc-chaos agent` drives each rtc-node like an app (`nix/chaos/browser/agent.js` in browsers): reliable, live and raw channels, replicator streams with joining and leaving listeners, slow readers with `recvCredit`, session churn. Every message carries uid, seq, time and hash (`chaos/schema.md`).
+- **Faults** (`nix/chaos/lab.py`, seeded): netem loss/latency/reorder/corruption, rate caps, MTU and PMTU blackholes, flaps, silent vs refusing blackholes, UDP cut, WAN partitions, outages around the 60 s resume limit, NAT rebinding and IP changes, kill/freeze/restart, frozen or offline tabs, CPU/memory/disk/fd limits, relay quotas, clock skew, a frozen Tor network. Named scenarios in `nix/chaos/scenarios/`.
+- **Oracle:** `rtc-chaos check`: exactly-once in-order delivery or an error, liveness after heals, live gaps reported exactly, replicator order and failover, `/admin/flow` within the windows, no leaks, no crashes, a final echo mesh.
+- **Report:** one finding per bug (signature: invariant + fault kinds), a chart and the logs around it, the replay command, reproduced 2/2 or flaky, and the smallest fault set (delta debugging) as a ready scenario.
 
 ---
 
@@ -748,6 +765,7 @@ flowchart LR
 
 - Nodes update themselves from the nightly release within the hour, relays included: **a broken nightly reaches the whole network**, which is what the 10-minute trial and rollback guard against.
 - The nightly is a moving tag; the binary's commit is in `--version` and crash reports.
+- **`chaos.yml`**, nightly: the chaos lab (previous slides) with the date as seed; the report is the `chaos-report-<date>` artifact, its findings in the job summary.
 
 ---
 

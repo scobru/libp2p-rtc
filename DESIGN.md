@@ -45,7 +45,7 @@ app ── Node (Clone handle) ──commands──▶ swarm task ──▶ libp
                                                            ├ relay server   (while publicly reachable, metered)
                                                            ├ DCUtR          (hole punching)
                                                            ├ identify, AutoNAT v2 client/server
-                                                           ├ ping           (keepalive, RTT)
+                                                           ├ ping           (RTT; 3 failed in a row close the connection)
                                                            ├ gossipsub      (relay announcements, peer records)
                                                            ├ UPnP, mDNS     (port mappings, LAN peers)
                                                            └ libp2p-stream  (channels)
@@ -159,11 +159,38 @@ so browsers dial them directly rather than all crowding onto one relay.
   the connection breaks: the old stream is replaced by a new one, which may be on a different
   connection. That covers the relayed connection closing after hole punching. A driver task per
   channel keeps unacknowledged frames, and ACKs mean "read by the app", so the window (16 messages, 4 MiB)
-  bounds memory on both sides. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
+  bounds memory on both sides, across resumes too (a resuming HELLO counts what the app read). A peer that sends past it is reset. The opener
+  resumes with RESUME, which never opens a channel (HELLO with count 0 does, which is what a sender
+  that read nothing would resume with): a node that ended the channel or restarted answers RESET.
+  The version is negotiated before the first frame: the opener offers `P+rtc/2` before `P`
+  (`Control::open_stream_on_any` in `vendor/libp2p-stream`), so it knows whether the peer speaks v2,
+  where each side sends KEEPALIVE every 5 s and 30 s of silence on the stream stalls the channel.
+  That is what finds a dead stream on a connection that looks alive; noticing connections close
+  (below) only finds most of them sooner, and is all v1 has. v2 skips frame types it doesn't
+  know, so later frames need no new name.
+  The stream is read and written
+  on tasks of their own: a write into a connection the peer has closed, unnoticed (as over Tor),
+  can hang, and must not keep the driver from taking the peer's resume on a new stream. Through rtc-node "the app" is
+  the node's client only if its session uses receive credit (`recvCredit`); otherwise the node
+  acknowledges what it has written to the WebSocket, which a browser reads without limit.
+  `Node::flow()` (rtc-node: `GET /admin/flow`, web: `flow()`) reports each channel's
+  unacknowledged and unread frames and the relay's replicator queues, so tests and operators can
+  see the bounds hold. Wire format and resumption: [PROTOCOL.md](PROTOCOL.md).
 - **Raw streams** are the stream's bytes as they are, for other libp2p implementations'
-  protocols. They don't resume.
+  protocols. They don't resume. One cut off before it was closed is reset, so its peer reads an
+  error, not a clean end (patched `libp2p-quic` and `yamux`, `vendor/`). The `libp2p-quic` patch
+  also closes a connection libp2p drops and makes its streams let go of it: quinn keeps the
+  endpoint's UDP socket while any stream handle lives, so a node shut down with streams still
+  held kept its port.
 - Per-message reliability options from WebRTC (`maxRetransmits`, unordered) are not offered;
   streams on QUIC don't block each other, which covers the reason those options usually exist.
+- **App topics** (`Node::topic_subscribe`, `topic_publish`; rtc-node `topic_*`): small messages
+  flooded on gossipsub under `/libp2p-rtc/app<topic>`, for queries that must reach many peers
+  (freeseek's search). Lossy and unsigned by the node; answers come back on channels. Relays
+  carry the topics of peers behind them, metered (see *Relays and metering*, `src/topicrelay.rs`).
+- **App signatures** (`Node::sign`, `sign::verify`; rtc-node `sign`, `verify`, v3 `scopes.sign`): the
+  node's key signs app data under a domain, behind a fixed prefix so no app can get the node's own
+  records signed.
 - Spore uses its own protocols through rtc-node: `/spore/p2p/1` for data channels and
   `/spore/radio/1` for radio.
 
@@ -226,17 +253,35 @@ That is the enforcement half of "metered". The accounting half is built too (`sr
 protocol `/libp2p-rtc/metering/1`). "Metered" means **reciprocity** (bandwidth for bandwidth),
 not payment:
 
+- **The relay counts.** It charges each side of a circuit for the bytes it sends, as it forwards
+  them (a hook in `vendor/libp2p-relay`'s circuit copy), and an onion pipe's client for both
+  ways. The relay is the one giving credit, so its own count decides: nothing depends on the
+  peer reporting honestly or its reports arriving. Past the allowance it refuses new circuits;
+  a whole allowance further (`may_keep_relaying`) it cuts the circuit, so a circuit opened with
+  credit can't run on far past it, and a payer has time to pay first.
 - **Receipts.** Every second, a peer that sent anything through a relay signs `(relay, payer,
-  epoch, cumulative bytes)` with its libp2p key and sends it to the relay. Cumulative counters
-  make receipts idempotent and replay-safe; the epoch is random per run.
+  epoch, cumulative bytes)` with its libp2p key and sends it to the relay. Relays from before
+  they counted themselves charged by these; relays now only check them. The payer keeps its own
+  side of the ledger from them. Cumulative counters make receipts idempotent and replay-safe;
+  the epoch is random per run. Signed, they could prove service to third parties (cross-peer
+  credit, below); the relay's own count can't.
 - **Ledger.** Each node keeps a bilateral credit ledger per peer (`ledger.json` in rtc-node):
   what the peer gave us (bytes it relayed for us, or bought with proof-of-work) minus bytes we
   relayed for it. We relay for a peer while its balance plus the free allowance (16 MiB) is
   positive. Bilateral only: a global score built from published receipts is open to Sybil peers
   vouching for each other.
+- **Topic relaying** (`src/topicrelay.rs`, PROTOCOL.md *Topic relaying*): peers behind NAT ask
+  their relays to carry their app topics; relays subscribe for them, find the other relays
+  carrying a topic as DHT providers and connect to a few, so the topic spans the relays. A relay
+  that doesn't use a topic itself charges whoever hands it a message: size times fan-out, in the
+  circuit ledger (other relays' messages are free: charged where they entered). Past the
+  allowance it answers the peer's next join with `Pay`; a whole allowance further its gossipsub
+  ignores the peer until a proof-of-work payment brings it back. Charging happens after gossipsub
+  forwards (no per-message validation: manual validation on every node slowed tests that flood
+  connections), so a peer gets at most one allowance more than it paid for.
 - **Onion pipes** (see *Tor*) cost what a circuit does, and the return path too: the relay
   counts the bytes it pipes back to the peer, and the peer keeps the same count, since the
-  onion side can't pay. Both go into the ledger like receipts.
+  onion side can't pay. Both go into the ledger.
 - **Proof-of-work.** A peer out of credit buys more by solving a SHA-256 challenge from the relay
   (1 byte per hash by default: CPU is cheap next to bandwidth). The hash covers the relay's and
   the payer's peer ids, so work can't be passed on. A payer solves at most 2^31 hashes (about
@@ -284,7 +329,7 @@ libp2p's QUIC transport doesn't expose datagrams, so there is no unreliable path
   when its relay goes away, and relays tell the publisher who subscribes. A publisher can leave a
   header (codec setup, a keyframe) that relays send each new subscriber first, and ask relays
   to mirror the stream from the one it uploads to, so it reaches more than 64 listeners while
-  it uploads once (`/replicate/2`). Subscribers start on a random relay of the ticket's.
+  it uploads once (`/replicate/2`). Subscribers start on a random relay of the ticket's, never themselves (a node can't dial itself).
   Spore's radio uses
   it, falling back to direct channels. Wire format: PROTOCOL.md, *Replicator streams*; design notes: `plans/replicator.md`.
 
@@ -317,7 +362,9 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
   (direct and circuit) failed. It needs no relay quota, and it
   works when both peers are behind symmetric NAT and no relay is reachable.
 - **Relays and discovery:** relays may also publish an onion address, so they stay reachable
-  when their IP is blocked; signalling lookups can go over Tor too.
+  when their IP is blocked; signalling lookups can go over Tor too. A circuit through a relay's
+  onion address (`/onion3/…/p2p/<relay>/p2p-circuit/p2p/<peer>`) is the relay transport's: the
+  Tor transport refuses it, and the relay transport reaches the relay over Tor.
 - **Limits:** six hops and high latency, so it's fine for files but poor for live audio. No
   hole punching over Tor (DCUtR needs direct paths, and would expose real IPs anyway).
 - **Onion-only privacy mode:** `Config::onion_only(keypair, onion)`. Reachability is the default
@@ -340,9 +387,9 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
   service. Admission is the circuits': relaying, credit, and limits (16 pipes, 2 per peer, 8 Tor
   dials at once, 60 s per dial), with the circuit limits on bytes and duration per pipe. Pipes
   count toward the announced load. Every relay serves them by default (rtc-node:
-  `onion-relay`). Billing is a circuit's, both ways: the client's receipts cover what it sends,
-  and the bytes the relay pipes back (the peer behind Tor can't pay) the relay charges and the
-  client counts the same, so its debt is paid off like any other.
+  `onion-relay`). Billing is a circuit's, both ways: the relay charges the client what it sends,
+  and the bytes it pipes back (the peer behind Tor can't pay), which the client counts the same,
+  so its debt is paid off like any other.
 - **State:** Arti keeps keys and guard state in `OnionConfig::state_dir`; the onion address is
   derived from the stored key, so keep the directory to keep the address. SQLite is bundled
   (`static-sqlite`) so Windows and macOS need no system library.
@@ -363,7 +410,7 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
 2. **Spore backend (built).** Spore drives an rtc-node (its own, or a local one) over protocol
    v3, on its own protocols.
 3. **Audio (built)** over streams as above, and radio over replicator streams.
-4. **Metering (built)**: receipts, ledger, proof-of-work, relay selection by credit and RTT.
+4. **Metering (built)**: relay-side counting, receipts, ledger, proof-of-work, relay selection by credit and RTT.
 5. **Datagrams** upstream.
 6. **Tor (built, always on)** on `arti-client`, with onion-only mode; every node, relays
    included, publishes an onion address, and relays pipe onion connections for browsers.
@@ -374,6 +421,14 @@ Browsers (wasm) have no Tor; relays dial onion addresses for them (*Onion relay*
    `plans/lag-watching.md`; wire format: PROTOCOL.md, *Lag reports*.
 8. **Relay trust (built).** Local relay scores and manual blocks, user-set trust edges, and
    flags shared and counted by trust: `plans/trust.md`.
+9. **Chaos lab (built).** 21 rtc-nodes and 4 browser nodes in network namespaces of one VM
+   (`nix/chaos.nix`), behind cone, symmetric, double, UDP-less and Tor-only NATs, keep channels,
+   raw streams and replicator streams busy (`rtc-chaos agent`, `chaos/`) under a seeded schedule
+   of network, process, browser and resource faults (`nix/chaos/lab.py`). An oracle
+   (`rtc-chaos check`) checks every message, flow counter (`/admin/flow`) and crash, and writes a
+   report with one finding per bug, its replay command and the smallest fault set that still
+   triggers it. Nightly in CI (`chaos.yml`), as soaks (`nix/chaos/soak.sh`), and short in
+   `nix flake check` (`chaos-smoke`). Design: `plans/chaos-net.md`.
 
 ## Risks and open questions
 

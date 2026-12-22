@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -13,7 +13,7 @@ use libp2p_rtc::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::App;
@@ -46,6 +46,8 @@ impl From<Error> for ApiError {
             Error::OpenChannel(_) => "open_failed",
             Error::BadTicket(_) => "bad_ticket",
             Error::Replicate(_) => "replicate_failed",
+            Error::BadTopic(_) | Error::BadDomain(_) => "bad_request",
+            Error::Publish(_) => "publish_failed",
             Error::Channel(reason) => return reason.clone().into(),
             Error::Shutdown => "shutdown",
             _ => "internal",
@@ -173,6 +175,8 @@ enum WriteCmd {
 struct ChanEntry {
     tx: mpsc::Sender<WriteCmd>,
     credit: usize,
+    /// Frames the client will take (`recvCredit` sessions); `None` where the node sends freely.
+    recv: Option<Arc<Semaphore>>,
     reader: AbortHandle,
     /// Raw streams: whether reading and writing are done.
     raw: Option<(bool, bool)>,
@@ -198,6 +202,30 @@ impl OpenChannel {
 impl Drop for OpenChannel {
     fn drop(&mut self) {
         OPEN_CHANNELS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What `GET /admin/flow` shows of a session; registered in [`App::session_gauges`] while it lives.
+pub struct SessionGauges {
+    version: u8,
+    recv_credit: AtomicBool,
+    out: mpsc::WeakSender<Message>,
+    /// A v2 session's onion-only node: its channels aren't the main node's.
+    onion: std::sync::Mutex<Option<Node>>,
+}
+
+impl SessionGauges {
+    pub fn json(&self) -> Value {
+        // What waits for the WebSocket: bounded by OUT_QUEUE.
+        let out_queued = self.out.upgrade().map_or(0, |out| OUT_QUEUE - out.capacity());
+        let onion = self.onion.lock().expect("gauges lock poisoned").as_ref().map(Node::flow);
+        json!({
+            "version": self.version,
+            "recvCredit": self.recv_credit.load(Ordering::Relaxed),
+            "outQueued": out_queued,
+            "outQueue": OUT_QUEUE,
+            "onion": onion,
+        })
     }
 }
 
@@ -236,8 +264,13 @@ struct Session {
     channels: HashMap<u32, ChanEntry>,
     /// Per protocol, its accept tasks (one per identity).
     protocols: HashMap<String, Vec<AbortHandle>>,
+    /// Per app topic, the tasks forwarding its messages (one per identity).
+    topics: HashMap<String, AbortOnDrop>,
     next_ch: u32,
     hello: bool,
+    /// `hello` asked for receive credit: channels send the client only what it has credit for.
+    recv_credit: bool,
+    gauges: Arc<SessionGauges>,
 }
 
 pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) {
@@ -255,6 +288,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
     let mut stop = app.stop.clone();
     let mut hint = app.hint.clone();
     let mut revoked = app.auth.revoked.subscribe();
+    let gauges = Arc::new(SessionGauges { version, recv_credit: AtomicBool::new(false), out: out.downgrade(), onion: Default::default() });
+    {
+        let mut registered = app.session_gauges.lock().expect("gauges lock poisoned");
+        registered.retain(|g| g.strong_count() > 0);
+        registered.push(Arc::downgrade(&gauges));
+    }
     let mut session = Session {
         app,
         version,
@@ -268,8 +307,11 @@ pub async fn run(socket: WebSocket, app: Arc<App>, version: u8, client: Client) 
         ctl,
         channels: HashMap::new(),
         protocols: HashMap::new(),
+        topics: HashMap::new(),
         next_ch: 1,
         hello: false,
+        recv_credit: false,
+        gauges,
     };
     let mut events: Option<tokio::sync::broadcast::Receiver<Arc<str>>> = None;
 
@@ -400,12 +442,17 @@ impl Session {
                 if self.hello {
                     return Err(api_error("bad_request", "hello was already sent"));
                 }
-                let limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+                self.recv_credit = match request.get("recvCredit") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(on)) => *on,
+                    Some(_) => return Err(api_error("bad_request", "recvCredit must be a boolean")),
+                };
+                self.gauges.recv_credit.store(self.recv_credit, Ordering::Relaxed);
                 if self.version == 1 {
                     self.regular = Some(Regular { node: node.clone(), policy: TorPolicy::Auto });
                     self.hello = true;
                     let hint = self.app.hint.borrow().clone();
-                    let ok = json!({ "peerId": node.peer_id().to_string(), "hint": hint, "limits": limits });
+                    let ok = json!({ "peerId": node.peer_id().to_string(), "hint": hint, "limits": self.limits() });
                     self.reply(id, ok).await;
                     return Ok(());
                 }
@@ -524,6 +571,18 @@ impl Session {
                 entry.tx.try_send(WriteCmd::Header(header)).map_err(|_| api_error("no_credit", "channel queue is full"))?;
                 self.reply(id, json!({})).await;
             }
+            "credit" => {
+                let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
+                let n = request.get("messages").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing messages"))?;
+                let entry = self.channels.get(&ch).ok_or_else(|| api_error("unknown_channel", ch))?;
+                let recv = entry.recv.as_ref().ok_or_else(|| api_error("bad_request", format!("channel {ch} has no receive credit")))?;
+                // Credit only comes back, so it never passes the window it started with.
+                if n == 0 || n > (WINDOW - recv.available_permits().min(WINDOW)) as u64 {
+                    return Err(api_error("bad_request", format!("credit beyond the window of {WINDOW}")));
+                }
+                recv.add_permits(n as usize);
+                self.reply(id, json!({})).await;
+            }
             "close" | "reset" => {
                 let ch = request.get("ch").and_then(Value::as_u64).ok_or_else(|| api_error("bad_request", "missing ch"))? as u32;
                 let entry = self.channels.get(&ch).ok_or_else(|| api_error("unknown_channel", ch))?;
@@ -536,6 +595,66 @@ impl Session {
                     self.finish(ch, Some(api_error("reset", "reset by this session"))).await;
                 }
                 self.reply(id, json!({})).await;
+            }
+            "topic_subscribe" => {
+                let topic = str_field("topic")?.to_owned();
+                self.may_use_topic(&topic)?;
+                if !self.topics.contains_key(&topic) {
+                    let mut tasks = Vec::new();
+                    for (ident, node, _) in self.nodes() {
+                        let mut subscription = node.topic_subscribe(&topic).await?;
+                        let (out, version) = (self.out.clone(), self.version);
+                        let task = tokio::spawn(async move {
+                            while let Some(m) = subscription.next().await {
+                                let mut ev = json!({ "ev": "topic", "topic": m.topic, "from": m.source.map(|p| p.to_string()), "data": data_encoding::BASE64.encode(&m.data) });
+                                if version >= 2 {
+                                    ev["as"] = ident.name().into();
+                                }
+                                if out.send(event(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        tasks.push(task.abort_handle());
+                    }
+                    self.topics.insert(topic, AbortOnDrop(tasks));
+                }
+                self.reply(id, json!({})).await;
+            }
+            "topic_unsubscribe" => {
+                let topic = str_field("topic")?;
+                self.topics.remove(topic).ok_or_else(|| api_error("not_subscribed", topic))?;
+                self.reply(id, json!({})).await;
+            }
+            "topic_publish" => {
+                let topic = str_field("topic")?.to_owned();
+                self.may_use_topic(&topic)?;
+                let data = data_encoding::BASE64.decode(str_field("data")?.as_bytes()).map_err(|_| api_error("bad_request", "data must be base64"))?;
+                let node = self.node_as(request)?;
+                tokio::spawn(async move {
+                    let result = node.topic_publish(&topic, data).await.map(|()| json!({})).map_err(Into::into);
+                    let _ = ctl.send(Ctl::Reply { id, result });
+                });
+            }
+            "sign" => {
+                let domain = str_field("domain")?;
+                if let Some(a) = self.authorized.as_ref().filter(|_| self.version >= 3)
+                    && !a.scopes.allow_sign(domain)
+                {
+                    return Err(api_error("forbidden", format!("this app may not sign for {domain}")));
+                }
+                let data = data_encoding::BASE64.decode(str_field("data")?.as_bytes()).map_err(|_| api_error("bad_request", "data must be base64"))?;
+                let node = self.node_as(request)?;
+                let signature = node.sign(domain, &data)?;
+                let ok = json!({ "signature": data_encoding::BASE64.encode(&signature), "peerId": node.peer_id().to_string() });
+                self.reply(id, ok).await;
+            }
+            "verify" => {
+                let peer = peer_field()?;
+                let decode = |name: &str| data_encoding::BASE64.decode(str_field(name)?.as_bytes()).map_err(|_| api_error("bad_request", format!("{name} must be base64")));
+                let (data, signature) = (decode("data")?, decode("signature")?);
+                let valid = libp2p_rtc::sign::verify(&peer, str_field("domain")?, &data, &signature);
+                self.reply(id, json!({ "valid": valid })).await;
             }
             "graph" => {
                 self.may_see_status_or_err()?;
@@ -584,16 +703,27 @@ impl Session {
         Ok((regular, onion_only))
     }
 
+    /// The `hello` reply's `limits`; `recvCredit` confirms that the session asked for it.
+    fn limits(&self) -> Value {
+        let mut limits = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+        if self.recv_credit {
+            limits["recvCredit"] = true.into();
+        }
+        limits
+    }
+
     /// Sets up the identities a v2/v3 session asked for; the `hello` reply.
     async fn open_identities(&mut self, regular: Option<bool>, onion_only: bool) -> Result<Value, ApiError> {
         let node = self.app.node.clone();
         self.regular = regular.map(|tor| Regular { node, policy: if tor { TorPolicy::Auto } else { TorPolicy::Never } });
         if onion_only {
-            self.onion = Some(Onion::start(&self.app).await?);
+            let onion = Onion::start(&self.app).await?;
+            *self.gauges.onion.lock().expect("gauges lock poisoned") = Some(onion.node.clone());
+            self.onion = Some(onion);
         }
         self.hello = true;
         let mut ok = self.identities().await?;
-        ok["limits"] = json!({ "maxMessage": MAX_MESSAGE, "window": WINDOW, "windowBytes": WINDOW_BYTES });
+        ok["limits"] = self.limits();
         Ok(ok)
     }
 
@@ -618,11 +748,11 @@ impl Session {
         let auth_text = |name: &str| auth.get(name).and_then(Value::as_str).map(str::to_owned);
         let app_name: String = text("app").unwrap_or_else(|| "An app".into()).chars().take(60).collect();
         let scopes = match request.get("scopes") {
-            None | Some(Value::Null) => crate::auth::Scopes { protocols: vec![], status: false },
+            None | Some(Value::Null) => crate::auth::Scopes { protocols: vec![], status: false, topics: vec![], sign: vec![] },
             Some(v) => serde_json::from_value::<crate::auth::Scopes>(v.clone()).map_err(|e| api_error("bad_request", format!("scopes: {e}")))?,
         };
-        if scopes.protocols.iter().any(|p| !p.starts_with('/')) {
-            return Err(api_error("bad_request", "protocol prefixes start with /"));
+        if scopes.protocols.iter().chain(&scopes.topics).chain(&scopes.sign).any(|p| !p.starts_with('/')) {
+            return Err(api_error("bad_request", "protocol, topic and signature prefixes start with /"));
         }
         let origin = self.client.origin.clone();
         let return_to = match (text("returnTo"), text("state")) {
@@ -703,6 +833,14 @@ impl Session {
             Some(a) if self.version >= 3 && !a.scopes.allow_protocol(protocol) => {
                 Err(api_error("forbidden", format!("this app may not use {protocol}")))
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// v3: whether the grant covers app topic `topic`.
+    fn may_use_topic(&self, topic: &str) -> Result<(), ApiError> {
+        match &self.authorized {
+            Some(a) if self.version >= 3 && !a.scopes.allow_topic(topic) => Err(api_error("forbidden", format!("this app may not use topic {topic}"))),
             _ => Ok(()),
         }
     }
@@ -910,17 +1048,20 @@ impl Session {
         // The window plus room for close and reset.
         let (tx, rx) = mpsc::channel(WINDOW + 2);
         let (out, ctl) = (self.out.clone(), self.ctl.clone());
+        // Subscriptions drop frames for whoever is behind, so nobody waits for their client.
+        let recv = (self.recv_credit && !subscription && !publication).then(|| Arc::new(Semaphore::new(WINDOW)));
+        let recv_credit = recv.clone();
         let (reader, raw) = match opened {
             Opened::Messages(channel, live) => {
                 let state = channel.state();
                 let (reader, writer) = channel.split();
                 tokio::spawn(write_messages(ch, writer, live, rx, ctl.clone()));
-                (tokio::spawn(read_messages(ch, reader, state, out, ctl)).abort_handle(), None)
+                (tokio::spawn(read_messages(ch, reader, state, recv_credit, out, ctl)).abort_handle(), None)
             }
             Opened::Raw(stream) => {
                 let (read, write) = stream.split();
                 tokio::spawn(write_raw(ch, write, rx, ctl.clone()));
-                (tokio::spawn(read_raw(ch, read, out, ctl)).abort_handle(), Some((false, false)))
+                (tokio::spawn(read_raw(ch, read, recv_credit, out, ctl)).abort_handle(), Some((false, false)))
             }
             Opened::Publication(publication) => {
                 let (tickets, subscribers) = (publication.tickets(), publication.subscribers());
@@ -936,7 +1077,7 @@ impl Session {
         let _purpose = purpose.map(|p| tagger.tag(peer, p));
         // A subscription is receive-only: no credit, so sending on it is a protocol error.
         let credit = if subscription { 0 } else { WINDOW };
-        self.channels.insert(ch, ChanEntry { tx, credit, reader, raw, publication, _open: OpenChannel::new(), _purpose });
+        self.channels.insert(ch, ChanEntry { tx, credit, recv, reader, raw, publication, _open: OpenChannel::new(), _purpose });
         if credit > 0 {
             self.send_json(json!({ "ev": "credit", "ch": ch, "messages": credit })).await;
         }
@@ -1003,6 +1144,15 @@ fn frame(ch: u32, payload: &[u8]) -> Message {
     Message::Binary(bytes.into())
 }
 
+/// Tasks that end with their owner (a session's topic subscription).
+struct AbortOnDrop(Vec<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(AbortHandle::abort);
+    }
+}
+
 fn event(value: Value) -> Message {
     Message::Text(value.to_string().into())
 }
@@ -1045,18 +1195,35 @@ async fn write_messages(ch: u32, mut writer: libp2p_rtc::ChannelWriter, live: bo
     writer.reset();
 }
 
+/// Waits until the client has receive credit, if its session uses it. Only the channel's reader
+/// takes credit, so what this saw is still there when the reader spends it.
+async fn recv_credit(credit: &Option<Arc<Semaphore>>) {
+    if let Some(credit) = credit {
+        drop(credit.acquire().await);
+    }
+}
+
+fn spend(credit: &Option<Arc<Semaphore>>) {
+    if let Some(credit) = credit {
+        credit.forget_permits(1);
+    }
+}
+
 async fn read_messages(
     ch: u32,
     mut reader: libp2p_rtc::ChannelReader,
     mut state: tokio::sync::watch::Receiver<ChannelState>,
+    credit: Option<Arc<Semaphore>>,
     out: mpsc::Sender<Message>,
     ctl: mpsc::UnboundedSender<Ctl>,
 ) {
     let mut eof = false;
     loop {
         tokio::select! {
-            message = reader.recv_frame(), if !eof => match message {
+            // Without credit nothing is read, so nothing is acknowledged and the peer's sends wait.
+            message = async { recv_credit(&credit).await; reader.recv_frame().await }, if !eof => match message {
                 Ok(Some(Frame::Data(message))) => {
+                    spend(&credit);
                     if out.send(frame(ch, &message)).await.is_err() {
                         return;
                     }
@@ -1087,7 +1254,8 @@ async fn read_messages(
             }
         }
     }
-    // Deliver what arrived before the channel ended.
+    // Deliver what arrived before the channel ended, without waiting for credit: `closed` must
+    // come even if the client returns none.
     while !eof {
         match reader.recv_frame().await {
             Ok(Some(Frame::Data(message))) => {
@@ -1231,15 +1399,18 @@ async fn write_raw(ch: u32, mut write: futures::io::WriteHalf<RawStream>, mut rx
     }
 }
 
-async fn read_raw(ch: u32, mut read: futures::io::ReadHalf<RawStream>, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
+async fn read_raw(ch: u32, mut read: futures::io::ReadHalf<RawStream>, credit: Option<Arc<Semaphore>>, out: mpsc::Sender<Message>, ctl: mpsc::UnboundedSender<Ctl>) {
     let mut buf = vec![0u8; RAW_CHUNK];
     let error = loop {
+        // Without credit the stream isn't read, and libp2p's flow control stops the peer.
+        recv_credit(&credit).await;
         match read.read(&mut buf).await {
             Ok(0) => {
                 let _ = out.send(event(json!({ "ev": "eof", "ch": ch }))).await;
                 break None;
             }
             Ok(n) => {
+                spend(&credit);
                 if out.send(frame(ch, &buf[..n])).await.is_err() {
                     return;
                 }

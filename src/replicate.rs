@@ -350,7 +350,7 @@ impl Room {
     }
 }
 
-struct Hub {
+pub(crate) struct Hub {
     limits: ReplicateLimits,
     rooms: HashMap<Id, Room>,
     /// Bytes in all queues; writers take theirs out without the hub's lock.
@@ -576,6 +576,7 @@ pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms, fill: Ar
     let mut incoming = node.accept_raw(PROTOCOL)?;
     let mut incoming_2 = node.accept_raw(PROTOCOL_2)?;
     let hub = Arc::new(Mutex::new(Hub { limits, rooms: HashMap::new(), queued: Arc::default(), bucket: (0.0, rt::Instant::now()) }));
+    *lock(&node.replicate_hub) = Some(Arc::downgrade(&hub));
     let relay = Relay { node: node.downgrade(), hub: hub.clone(), ledger: node.ledger.clone(), terms, relaying: node.relaying.clone() };
     rt::spawn(reap(Arc::downgrade(&hub), fill));
     let relay_2 = relay.clone();
@@ -591,6 +592,70 @@ pub(crate) fn serve(node: &Node, limits: ReplicateLimits, terms: Terms, fill: Ar
         }
     });
     Ok(())
+}
+
+pub(crate) type HubRef = Weak<Mutex<Hub>>;
+
+/// What this relay's replicator queues hold, for [`Node::flow`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReplicateFlow {
+    /// Bytes in all subscribers' queues: at most `max_queued`.
+    pub queued_bytes: usize,
+    pub max_queued: usize,
+    /// One subscriber's queue holds at most this many frames and bytes.
+    pub queue_frames: usize,
+    pub queue_bytes: usize,
+    pub streams: Vec<StreamFlow>,
+}
+
+/// One stream on this relay. Its id isn't shown: with the ticket's key, it's what subscribes.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamFlow {
+    pub publisher: PeerId,
+    /// `live`, `unpaid` (its frames dropped for want of credit) or `away` (in its grace period).
+    pub phase: &'static str,
+    pub subscribers: Vec<SubscriberFlow>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SubscriberFlow {
+    pub peer: PeerId,
+    /// Frames and bytes waiting to be written to it.
+    pub frames: usize,
+    pub bytes: usize,
+}
+
+/// The replicator queues, while we serve replicator streams.
+pub(crate) fn flow(node: &Node) -> Option<ReplicateFlow> {
+    let hub = lock(&node.replicate_hub).as_ref()?.upgrade()?;
+    let hub = lock_hub(&hub);
+    let streams = hub
+        .rooms
+        .values()
+        .map(|room| StreamFlow {
+            publisher: room.publisher,
+            phase: match room.phase {
+                Phase::Live => "live",
+                Phase::Unpaid { .. } => "unpaid",
+                Phase::Away { .. } => "away",
+            },
+            subscribers: room
+                .subscribers
+                .iter()
+                .map(|q| {
+                    let state = lock_queue(q);
+                    SubscriberFlow { peer: q.peer, frames: state.frames.len(), bytes: state.bytes }
+                })
+                .collect(),
+        })
+        .collect();
+    Some(ReplicateFlow {
+        queued_bytes: hub.queued.load(Ordering::Relaxed),
+        max_queued: hub.limits.max_queued,
+        queue_frames: hub.limits.queue_frames,
+        queue_bytes: hub.limits.queue_bytes,
+        streams,
+    })
 }
 
 /// Ends streams whose publisher didn't come back in time, or that went quiet.
@@ -926,15 +991,8 @@ async fn forward(
 ) -> std::io::Result<()> {
     write_msg(w, OK, &[]).await?;
     let mut asked = None;
-    if let Some(header) = header {
-        let credit = relay.charge(peer, header.len() + 5);
-        if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
-            write_msg(w, PAY, &owed).await?;
-        }
-        if credit != Credit::Out {
-            write_msg(w, HEADER, &header).await?;
-        }
-    }
+    // The header not sent yet, for want of credit: nothing goes before it.
+    let mut owed = header;
     loop {
         let (frames, ended, broken) = {
             let mut state = lock_queue(queue);
@@ -947,13 +1005,26 @@ async fn forward(
         }
         // The whole backlog in one write: flushing each frame can't keep up with a burst.
         let mut batch = Vec::new();
-        for (kind, frame) in frames {
+        let mut send = |kind: u8, frame: &[u8]| {
             let credit = relay.charge(peer, frame.len() + 5);
-            if let Some(owed) = relay.ask_to_pay(peer, credit, &mut asked) {
-                push_msg(&mut batch, PAY, &owed);
+            if let Some(due) = relay.ask_to_pay(peer, credit, &mut asked) {
+                push_msg(&mut batch, PAY, &due);
             }
             if credit != Credit::Out {
-                push_msg(&mut batch, kind, &frame);
+                push_msg(&mut batch, kind, frame);
+            }
+            credit != Credit::Out
+        };
+        for (kind, frame) in owed.take().map(|header| (HEADER, header)).into_iter().chain(frames) {
+            if kind == DATA
+                && let Some(header) = owed.take()
+                && !send(HEADER, &header)
+            {
+                owed = Some(header);
+                continue;
+            }
+            if !send(kind, &frame) && kind == HEADER {
+                owed = Some(frame);
             }
         }
         if !batch.is_empty() {
@@ -1507,7 +1578,12 @@ impl Node {
     /// Listens to the stream in `ticket`. Fails if none of its relays has the stream. If the
     /// relay goes away, tries the ticket's relays again for a minute before giving up.
     pub async fn subscribe(&self, ticket: &Ticket) -> Result<Subscription> {
-        let relays = relays_of(&ticket.relays);
+        // A node can't dial itself: a relay of the ticket's listens through the others.
+        let mut relays = relays_of(&ticket.relays);
+        relays.retain(|(relay, _)| *relay != self.peer_id);
+        if relays.is_empty() && !ticket.relays.is_empty() {
+            return Err(Error::Replicate("the ticket's only relay is this node: subscribe from another one".into()));
+        }
         // From a random relay of the ticket's, so subscribers spread over them.
         let start = usize::from(random::<1>()[0]) % relays.len().max(1);
         let (at, r, w) = self.subscribe_any(ticket.id, &relays, start).await?;
